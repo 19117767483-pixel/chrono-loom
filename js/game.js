@@ -3,9 +3,12 @@
   const M = CL.MathUtil;
 
   const EPOCH_TITLES = [
-    '星弦初织', '猎影交错', '日蚀初临', '裂晶回响', '光幕潮汐',
-    '星蚀再现', '奇点协奏', '无尽织界', '天穹终章'
+    '星弦初织', '猎影交错', '星穹巨兽', '裂晶回响', '光幕潮汐',
+    '双星降临', '奇点协奏', '无尽织界', '天穹终章'
   ];
+
+  const MAX_BULLETS = 82;
+  const MAX_SPARKS = 32;
 
   class ChronoLoomGame {
     constructor() {
@@ -13,27 +16,35 @@
       this.renderer = new CL.Renderer(this.canvas);
       this.audio = new CL.SoundEngine();
       this.particles = new CL.ParticleSystem();
+      this.ripples = new CL.SpaceRipples();
 
-      this.width = window.innerWidth;
-      this.height = window.innerHeight;
-      this.dpr = Math.min(window.devicePixelRatio || 1, 2);
-      this.warpGrid = new CL.WarpGrid(this.width, this.height, 56);
+      // 物理视口尺寸 & 固定星穹世界半径（电脑与手机共享同一宏大星域！）
+      this.viewW = window.innerWidth;
+      this.viewH = window.innerHeight;
+      this.worldRadius = 920;
+      this.isTouchDevice = ('ontouchstart' in window) || navigator.maxTouchPoints > 0;
+      if (this.isTouchDevice) document.body.classList.add('is-touch');
+
+      // 动态自适应相机：手机小屏自动缩小倍率拉大视野，并平滑跟随光梭
+      this.camera = { x: 0, y: 0, zoom: 1 };
 
       this.themeKey = 'aurora';
-      this.state = 'title'; // title | playing | relic | paused | gameover
+      this.state = 'title';
       this.time = 0;
       this.lastFrame = performance.now();
+      this.hudSyncAccum = 0;
+      this.hudCache = {};
 
-      // 输入状态
+      // 输入状态（屏幕坐标 -> 实时转世界坐标）
       this.inputMode = 'mouse';
-      this.mouse = { x: this.width * 0.5, y: this.height * 0.5 };
+      this.pointerScreen = { x: this.viewW * 0.5, y: this.viewH * 0.5 };
+      this.pointerActive = false;
+      this.activeTouchId = null;
       this.keys = new Set();
 
-      // 演示模式 AI
       this.demoAngle = 0;
-
-      // 游戏数据
       this.bestScore = Number(localStorage.getItem('chrono_loom_best') || 0);
+
       this.resetRunState();
       this.cacheDOM();
       this.bindEvents();
@@ -50,12 +61,14 @@
         bottomHud: document.getElementById('bottom-hud'),
         hpPips: document.getElementById('hp-pips'),
         waveDisplay: document.getElementById('wave-display'),
+        anomalyPill: document.getElementById('anomaly-pill'),
         waveBarFill: document.getElementById('wave-bar-fill'),
         relicTray: document.getElementById('relic-tray'),
         bossBar: document.getElementById('boss-bar'),
         bossName: document.getElementById('boss-name'),
         bossPhase: document.getElementById('boss-phase'),
         bossFill: document.getElementById('boss-fill'),
+        buffBar: document.getElementById('buff-bar'),
         scoreDisplay: document.getElementById('score-display'),
         comboBadge: document.getElementById('combo-badge'),
         comboMult: document.getElementById('combo-mult'),
@@ -70,9 +83,11 @@
         banner: document.getElementById('banner'),
         bannerSub: document.getElementById('banner-sub'),
         bannerTitle: document.getElementById('banner-title'),
+        bannerDesc: document.getElementById('banner-desc'),
         titleOverlay: document.getElementById('title-overlay'),
         relicOverlay: document.getElementById('relic-overlay'),
         relicChoices: document.getElementById('relic-choices'),
+        btnRerollRelic: document.getElementById('btn-reroll-relic'),
         pauseOverlay: document.getElementById('pause-overlay'),
         pauseStats: document.getElementById('pause-stats'),
         codexOverlay: document.getElementById('codex-overlay'),
@@ -91,48 +106,63 @@
 
     resetRunState() {
       this.player = {
-        x: this.width * 0.5,
-        y: this.height * 0.5,
+        x: 0,
+        y: 0,
         vx: 0,
         vy: 0,
         angle: 0,
-        radius: 10,
+        radius: 11,
         hp: 4,
         maxHp: 4,
         invuln: 1.0
       };
+      this.camera.x = 0;
+      this.camera.y = 0;
+
       this.trail = [];
       this.enemies = [];
       this.bullets = [];
       this.sparks = [];
       this.pickups = [];
+      this.props = []; // 星耀陨核 & 共鸣星碑
+      this.decoys = []; // 相位残影
       this.pendingEchoes = [];
       this.boss = null;
       this.particles.clear();
+      this.ripples.clear();
 
       this.score = 0;
       this.wave = 1;
       this.waveQuota = 10;
       this.waveProgress = 0;
-      this.spawnTimer = 0.6;
+      this.anomaly = CL.ANOMALIES[0];
+      this.spawnTimer = 0.55;
+      this.propTimer = 3.5;
+      this.spiritTimer = 9.0;
+
       this.combo = 0;
       this.comboTimer = 0;
-      this.comboMaxTime = 4.2;
+      this.comboMaxTime = 4.4;
       this.snapCooldown = 0;
-      this.snapMaxCooldown = 2.6;
+      this.snapMaxCooldown = 2.5;
 
       this.hitStop = 0;
       this.shake = 0;
       this.damageFlash = 0;
       this.dilateTimer = 0;
+      this.freezeTimer = 0;
+      this.overclockTimer = 0;
       this.bannerTimer = 0;
 
       this.relics = {};
+      this.rerollsLeft = 2;
+      this.wingLoopCounter = 0;
       this.stats = {
         kills: 0,
         loops: 0,
         maxLoopCapture: 0
       };
+      this.hudCache = {};
     }
 
     relicLevel(id) {
@@ -140,15 +170,39 @@
     }
 
     get threadMaxAge() {
-      return 3.5 * (1 + this.relicLevel('silk') * 0.32);
+      const base = this.overclockTimer > 0 ? 4.8 : 3.6;
+      return base * (1 + this.relicLevel('silk') * 0.3);
     }
 
     get threadMaxPoints() {
-      return Math.round(135 * (1 + this.relicLevel('silk') * 0.32));
+      return Math.min(130, Math.round(92 * (1 + this.relicLevel('silk') * 0.25)));
     }
 
     get playerBaseSpeed() {
-      return 435 * (1 + this.relicLevel('silk') * 0.08);
+      let spd = 460 * (1 + this.relicLevel('silk') * 0.08);
+      if (this.overclockTimer > 0) spd *= 1.24;
+      if (this.anomaly && this.anomaly.id === 'overdrive') spd *= 1.14;
+      return spd;
+    }
+
+    get effectiveSnapMaxCd() {
+      if (this.overclockTimer > 0) return 0.15;
+      const factor = this.anomaly && this.anomaly.id === 'overdrive' ? 0.65 : 1;
+      return this.snapMaxCooldown * factor;
+    }
+
+    // 屏幕坐标 <-> 世界坐标精准转换
+    screenToWorld(sx, sy) {
+      return {
+        x: (sx - this.viewW * 0.5) / this.camera.zoom + this.camera.x,
+        y: (sy - this.viewH * 0.5) / this.camera.zoom + this.camera.y
+      };
+    }
+
+    computeTargetZoom() {
+      // 关键自洽适配：确保手机窄屏也能拥有至少 ~740 世界单位的宽阔短边视野，电脑大屏则保持精致 1.0 倍
+      const minSide = Math.min(this.viewW, this.viewH);
+      return M.clamp(minSide / 740, 0.54, 1.02);
     }
 
     applyTheme(key) {
@@ -159,7 +213,6 @@
       root.setProperty('--accent-1', t.accent1);
       root.setProperty('--accent-2', t.accent2);
       root.setProperty('--accent-3', t.accent3);
-
       document.querySelectorAll('.theme-chip').forEach((btn) => {
         btn.classList.toggle('active', btn.dataset.theme === key);
       });
@@ -168,10 +221,18 @@
     bindEvents() {
       window.addEventListener('resize', () => this.handleResize());
 
+      // 切后台/锁屏自动暂停，避免手机回来瞬间暴冲或卡顿
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden && this.state === 'playing') {
+          this.pauseGame();
+        }
+      });
+
       this.canvas.addEventListener('mousemove', (e) => {
         this.inputMode = 'mouse';
-        this.mouse.x = e.clientX;
-        this.mouse.y = e.clientY;
+        this.pointerActive = true;
+        this.pointerScreen.x = e.clientX;
+        this.pointerScreen.y = e.clientY;
       });
 
       this.canvas.addEventListener('mousedown', (e) => {
@@ -181,11 +242,12 @@
         }
       });
 
-      // 触摸支持（单指拖动操控 + 上方偏移防遮挡 + 独立按钮/双指折跃）
-      this.activeTouchId = null;
+      // 移动端丝滑触控（单指拖动 + 上移 36px 防手指遮挡 + 双指/独立按钮折跃）
       const enableTouchUI = () => {
+        this.isTouchDevice = true;
         if (!document.body.classList.contains('is-touch')) {
           document.body.classList.add('is-touch');
+          this.handleResize();
         }
       };
 
@@ -198,8 +260,9 @@
           const t = e.changedTouches[0];
           this.activeTouchId = t.identifier;
           this.inputMode = 'mouse';
-          this.mouse.x = t.clientX;
-          this.mouse.y = Math.max(24, t.clientY - 34);
+          this.pointerActive = true;
+          this.pointerScreen.x = t.clientX;
+          this.pointerScreen.y = Math.max(24, t.clientY - 36);
         } else if (e.touches.length >= 2) {
           this.triggerEchoSnap();
         }
@@ -213,8 +276,9 @@
           if (t.identifier === this.activeTouchId || this.activeTouchId === null) {
             this.activeTouchId = t.identifier;
             this.inputMode = 'mouse';
-            this.mouse.x = t.clientX;
-            this.mouse.y = Math.max(24, t.clientY - 34);
+            this.pointerActive = true;
+            this.pointerScreen.x = t.clientX;
+            this.pointerScreen.y = Math.max(24, t.clientY - 36);
             break;
           }
         }
@@ -224,6 +288,7 @@
         for (let i = 0; i < e.changedTouches.length; i++) {
           if (e.changedTouches[i].identifier === this.activeTouchId) {
             this.activeTouchId = null;
+            this.pointerActive = false;
             break;
           }
         }
@@ -265,16 +330,11 @@
           if (this.state === 'playing') this.pauseGame();
           else if (this.state === 'paused') this.resumeGame();
         }
-        if (code === 'KeyM') {
-          this.toggleMute();
-        }
+        if (code === 'KeyM') this.toggleMute();
       });
 
-      window.addEventListener('keyup', (e) => {
-        this.keys.delete(e.code);
-      });
+      window.addEventListener('keyup', (e) => this.keys.delete(e.code));
 
-      // UI 按钮事件
       document.querySelectorAll('.theme-chip').forEach((btn) => {
         btn.addEventListener('click', () => this.applyTheme(btn.dataset.theme));
       });
@@ -288,6 +348,13 @@
         else if (this.state === 'paused') this.resumeGame();
       });
       document.getElementById('btn-mute').addEventListener('click', () => this.toggleMute());
+      this.dom.btnRerollRelic.addEventListener('click', () => {
+        if (this.rerollsLeft > 0 && this.state === 'relic') {
+          this.rerollsLeft--;
+          this.audio.playGraze();
+          this.renderRelicCards();
+        }
+      });
 
       document.getElementById('btn-codex').addEventListener('click', () => {
         this.dom.titleOverlay.classList.add('hidden');
@@ -295,9 +362,7 @@
       });
       document.getElementById('btn-close-codex').addEventListener('click', () => {
         this.dom.codexOverlay.classList.add('hidden');
-        if (this.state === 'title') {
-          this.dom.titleOverlay.classList.remove('hidden');
-        }
+        if (this.state === 'title') this.dom.titleOverlay.classList.remove('hidden');
       });
 
       const backToTitle = () => {
@@ -314,13 +379,15 @@
     }
 
     handleResize() {
-      this.width = window.innerWidth;
-      this.height = window.innerHeight;
-      this.dpr = Math.min(window.devicePixelRatio || 1, 2);
-      this.canvas.width = Math.floor(this.width * this.dpr);
-      this.canvas.height = Math.floor(this.height * this.dpr);
+      this.viewW = window.innerWidth;
+      this.viewH = window.innerHeight;
+      // 手机端 DPR 限 1.5，兼顾清晰度与零卡顿；桌面端最高 2
+      const maxDpr = this.isTouchDevice ? 1.5 : 2;
+      this.dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
+      this.canvas.width = Math.floor(this.viewW * this.dpr);
+      this.canvas.height = Math.floor(this.viewH * this.dpr);
       this.renderer.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-      this.warpGrid.resize(this.width, this.height);
+      this.camera.zoom = this.computeTargetZoom();
     }
 
     hideAllOverlays() {
@@ -335,7 +402,7 @@
       this.audio.init();
       const muted = this.audio.toggleMute();
       this.dom.btnMute.classList.toggle('muted', muted);
-      this.dom.btnMute.textContent = muted ? '×' : '♪';
+      this.dom.btnMute.textContent = muted ? '静' : '音';
     }
 
     startGame() {
@@ -346,17 +413,19 @@
       this.dom.hud.classList.remove('hidden');
       this.dom.bottomHud.classList.remove('hidden');
       if (this.dom.mobileSnapBtn) this.dom.mobileSnapBtn.classList.remove('hidden');
-      this.mouse.x = this.player.x;
-      this.mouse.y = this.player.y;
+      this.pointerScreen.x = this.viewW * 0.5;
+      this.pointerScreen.y = this.viewH * 0.5;
+      this.pointerActive = false;
       this.startWave(1);
-      this.syncHUD();
+      this.syncHUD(true);
     }
 
     pauseGame() {
       this.state = 'paused';
       this.dom.pauseStats.innerHTML =
-        `当前星纪：<strong>${M.toRoman(this.wave)}</strong> &nbsp;|&nbsp; 分数：<strong>${this.score.toLocaleString()}</strong><br>` +
-        `已完成闭环：<strong>${this.stats.loops}</strong> &nbsp;|&nbsp; 湮灭构体：<strong>${this.stats.kills}</strong>`;
+        `当前星纪：<strong>第 ${this.wave} 纪</strong>（${this.anomaly.name}）<br>` +
+        `共鸣星尘：<strong>${this.score.toLocaleString()}</strong><br>` +
+        `完成闭环：<strong>${this.stats.loops}</strong> &nbsp;|&nbsp; 湮灭构体：<strong>${this.stats.kills}</strong>`;
       this.dom.pauseOverlay.classList.remove('hidden');
     }
 
@@ -366,36 +435,72 @@
       this.lastFrame = performance.now();
     }
 
-    showBanner(sub, title, duration = 2.1) {
+    showBanner(sub, title, desc = '', duration = 2.6) {
       this.dom.bannerSub.textContent = sub;
       this.dom.bannerTitle.textContent = title;
+      this.dom.bannerDesc.textContent = desc;
       this.dom.banner.classList.remove('hidden');
       this.bannerTimer = duration;
+    }
+
+    pickAnomaly(waveNum) {
+      if (waveNum === 1) {
+        // 第一纪从较友好的天象随机抽，立刻带来随机乐趣
+        const starter = ['calm', 'meteor', 'spirit'];
+        const id = starter[Math.floor(Math.random() * starter.length)];
+        return CL.ANOMALIES.find((a) => a.id === id) || CL.ANOMALIES[0];
+      }
+      const others = CL.ANOMALIES.filter((a) => a.id !== this.anomaly.id);
+      return others[Math.floor(Math.random() * others.length)] || CL.ANOMALIES[0];
     }
 
     startWave(waveNum) {
       this.wave = waveNum;
       this.waveProgress = 0;
+      this.props.length = 0;
       const isBossWave = waveNum % 3 === 0;
-      this.waveQuota = isBossWave ? 1 : Math.round(9 + waveNum * 4.5);
-      this.spawnTimer = 0.55;
+      this.waveQuota = isBossWave ? 1 : Math.round(10 + waveNum * 4.5);
+      this.anomaly = this.pickAnomaly(waveNum);
+      this.spawnTimer = 0.5;
+      this.propTimer = 2.5;
+      this.spiritTimer = this.anomaly.id === 'spirit' ? 3.2 : 11.0;
 
       const label = EPOCH_TITLES[(waveNum - 1) % EPOCH_TITLES.length];
-      this.showBanner(`EPOCH ${M.toRoman(waveNum)}`, isBossWave ? '星蚀构体降临' : label, 2.3);
       this.audio.playFanfare(isBossWave);
 
       if (isBossWave) {
-        this.boss = new CL.EclipseBoss(this.width * 0.5, this.height * 0.28, waveNum);
-        this.warpGrid.impulse(this.boss.x, this.boss.y, 340, 260);
-        this.particles.addRing(this.boss.x, this.boss.y, 300, '#ff5b7f', 4, 0.7);
-        this.dom.bossBar.classList.remove('hidden');
+        // 第 3/6/9 纪随机或轮换在星蚀构体与双子星渊之间登场
+        const spawnTwin = waveNum === 6 || (waveNum > 6 && Math.random() < 0.5);
+        const bx = this.player.x;
+        const by = M.clamp(this.player.y - 260, -this.worldRadius + 240, this.worldRadius - 240);
+        this.boss = spawnTwin
+          ? new CL.TwinBoss(bx, by, waveNum)
+          : new CL.EclipseBoss(bx, by, waveNum);
+        this.ripples.add(this.boss.x, this.boss.y, 380, 24);
+        this.particles.addRing(this.boss.x, this.boss.y, 280, '#ff5b7f', 4, 0.7);
+        this.showBanner(
+          `第 ${waveNum} 纪 · 天象：${this.anomaly.name}`,
+          `${this.boss.name}降临`,
+          spawnTwin ? '同时将双星核心套入同一闭环可触发双倍湮灭！' : '先以闭环剥离外环星核，核心暴露后一举重创！',
+          3.2
+        );
       } else {
         this.boss = null;
-        this.dom.bossBar.classList.add('hidden');
-        // 开波预刷一小群微光碎屑，开局 1 秒即刻进入爽快节奏
-        this.spawnPack('mote', 4);
+        this.showBanner(
+          `第 ${waveNum} 纪 · ${this.anomaly.tag}：${this.anomaly.name}`,
+          label,
+          this.anomaly.desc,
+          2.8
+        );
+        this.spawnPackNearPlayer('mote', 4);
+        if (this.anomaly.id === 'obelisk') {
+          this.spawnWorldProp('obelisk');
+          this.spawnWorldProp('obelisk');
+        } else if (this.anomaly.id === 'meteor') {
+          this.spawnWorldProp('meteor');
+        }
       }
-      this.syncHUD();
+      this.syncHUD(true);
     }
 
     openRelicChoice() {
@@ -404,19 +509,24 @@
         this.startWave(this.wave + 1);
         return;
       }
-
       this.state = 'relic';
+      this.renderRelicCards();
+      this.dom.relicOverlay.classList.remove('hidden');
+    }
+
+    renderRelicCards() {
+      const choices = CL.pickRelicChoices(this.relics, 3);
       this.dom.relicChoices.innerHTML = '';
       choices.forEach((relic) => {
         const nextLvl = (this.relics[relic.id] || 0) + 1;
         const card = document.createElement('button');
-        card.className = 'relic-card';
+        card.className = `relic-card rarity-${relic.rarityClass || 'common'}`;
         card.innerHTML = `
           <div class="relic-icon">${relic.icon}</div>
           <div class="relic-name">${relic.name}</div>
-          <div class="relic-en">${relic.en}</div>
+          <div class="relic-rarity ${relic.rarityClass || ''}">${relic.rarity}</div>
           <div class="relic-desc">${relic.desc(nextLvl)}</div>
-          <div class="relic-level">LV.${nextLvl} / ${relic.maxLevel}</div>
+          <div class="relic-level">等级 ${nextLvl} / ${relic.maxLevel}</div>
         `;
         card.addEventListener('click', () => {
           this.relics[relic.id] = nextLvl;
@@ -429,68 +539,116 @@
           this.state = 'playing';
           this.lastFrame = performance.now();
           this.startWave(this.wave + 1);
-          this.syncHUD();
+          this.syncHUD(true);
         });
         this.dom.relicChoices.appendChild(card);
       });
-      this.dom.relicOverlay.classList.remove('hidden');
+
+      this.dom.btnRerollRelic.textContent = `↻ 重铸星盘（剩余 ${this.rerollsLeft} 次）`;
+      this.dom.btnRerollRelic.disabled = this.rerollsLeft <= 0;
     }
 
     addShake(amount) {
-      this.shake = Math.min(20, Math.max(this.shake, amount));
+      this.shake = Math.min(18, Math.max(this.shake, amount));
     }
 
     spawnBullet(x, y, vx, vy, color = '#d59bff', radius = 5.5) {
-      this.bullets.push({ x, y, vx, vy, color, radius, life: 7.0, grazed: false });
+      if (this.bullets.length >= MAX_BULLETS) this.bullets.shift();
+      this.bullets.push({ x, y, vx, vy, color, radius, life: 6.5, grazed: false });
     }
 
     spawnSpark(x, y) {
+      if (this.sparks.length >= MAX_SPARKS) this.sparks.shift();
       const ang = Math.random() * Math.PI * 2;
-      this.sparks.push({
-        x,
-        y,
-        vx: Math.cos(ang) * 240,
-        vy: Math.sin(ang) * 240,
-        life: 3.2
-      });
+      this.sparks.push({ x, y, vx: Math.cos(ang) * 240, vy: Math.sin(ang) * 240, life: 3.0 });
     }
 
-    spawnPickup(x, y) {
-      this.pickups.push({ x, y, life: 12.0 });
+    spawnPickup(x, y, forcedKind = null) {
+      if (this.pickups.length >= 6) this.pickups.shift();
+      let kind = forcedKind;
+      if (!kind) {
+        const r = Math.random();
+        if (this.player.hp < this.player.maxHp && r < 0.36) kind = 'aether';
+        else if (r < 0.58) kind = 'freeze';
+        else if (r < 0.8) kind = 'overclock';
+        else kind = 'magnet';
+      }
+      this.pickups.push({ x, y, kind, life: 14.0 });
     }
 
-    spawnEdgePosition() {
-      const margin = 36;
-      const side = Math.floor(Math.random() * 4);
-      if (side === 0) return { x: M.rand(margin, this.width - margin), y: margin };
-      if (side === 1) return { x: this.width - margin, y: M.rand(margin, this.height - margin) };
-      if (side === 2) return { x: M.rand(margin, this.width - margin), y: this.height - margin };
-      return { x: margin, y: M.rand(margin, this.height - margin) };
+    spawnWorldProp(kind) {
+      if (this.props.length >= 4) return;
+      const ang = Math.random() * Math.PI * 2;
+      const dist = M.rand(170, 440);
+      let x = this.player.x + Math.cos(ang) * dist;
+      let y = this.player.y + Math.sin(ang) * dist;
+      const d = Math.hypot(x, y);
+      if (d > this.worldRadius - 120) {
+        x = (x / d) * (this.worldRadius - 120);
+        y = (y / d) * (this.worldRadius - 120);
+      }
+      this.props.push({ kind, x, y, radius: kind === 'meteor' ? 20 : 18, life: 18 });
+      this.particles.addRing(x, y, 70, kind === 'meteor' ? '#ffb55a' : '#5ef2ff', 2, 0.45);
     }
 
-    spawnPack(type, count) {
-      const anchor = this.spawnEdgePosition();
+    // 在玩家当前视野周围的合理环形区刷怪（既不贴脸也不远到找不着）
+    spawnPositionNearPlayer() {
+      const minDist = 300;
+      const maxDist = 520;
+      for (let tries = 0; tries < 6; tries++) {
+        const a = Math.random() * Math.PI * 2;
+        const d = M.rand(minDist, maxDist);
+        const x = this.player.x + Math.cos(a) * d;
+        const y = this.player.y + Math.sin(a) * d;
+        if (Math.hypot(x, y) < this.worldRadius - 50) return { x, y };
+      }
+      const a = Math.random() * Math.PI * 2;
+      const r = M.rand(120, this.worldRadius - 90);
+      return { x: Math.cos(a) * r, y: Math.sin(a) * r };
+    }
+
+    spawnPackNearPlayer(type, count) {
+      const anchor = this.spawnPositionNearPlayer();
       for (let i = 0; i < count; i++) {
-        const ox = M.clamp(anchor.x + M.rand(-45, 45), 32, this.width - 32);
-        const oy = M.clamp(anchor.y + M.rand(-45, 45), 32, this.height - 32);
-        this.enemies.push(new CL.Enemy(type, ox, oy, this.wave));
+        if (this.enemies.length >= 24) break;
+        const x = anchor.x + M.rand(-52, 52);
+        const y = anchor.y + M.rand(-52, 52);
+        this.enemies.push(new CL.Enemy(type, x, y, this.wave));
       }
     }
 
-    spawnWaveEnemies(dt) {
+    spawnWaveContent(dt) {
+      // 场内天象机关刷新
+      if (this.anomaly.id === 'meteor' || this.anomaly.id === 'obelisk') {
+        this.propTimer -= dt;
+        if (this.propTimer <= 0) {
+          this.propTimer = this.anomaly.id === 'meteor' ? 5.2 : 7.5;
+          this.spawnWorldProp(this.anomaly.id);
+        }
+      }
+
+      // 随机奇遇：流光星灵刷新
+      this.spiritTimer -= dt;
+      if (this.spiritTimer <= 0) {
+        this.spiritTimer = this.anomaly.id === 'spirit' ? M.rand(7, 10) : M.rand(16, 22);
+        const hasSpirit = this.enemies.some((e) => e.type === 'spirit');
+        if (!hasSpirit && !this.boss) {
+          const pos = this.spawnPositionNearPlayer();
+          this.enemies.push(new CL.Enemy('spirit', pos.x, pos.y, this.wave));
+          this.particles.addText(this.player.x, this.player.y - 44, '✦ 流光星灵现身！速去围捕 ✦', '#ffe875', 1.05);
+        }
+      }
+
       this.spawnTimer -= dt;
       if (this.spawnTimer > 0) return;
 
       if (this.boss) {
-        // Boss 战期间定时补充少量微光碎屑作为玩家刷连击和刷新折跃的弹药
-        if (this.enemies.length < 5) {
-          this.spawnPack('mote', 3);
-        }
+        if (this.enemies.length < 5) this.spawnPackNearPlayer('mote', 3);
         this.spawnTimer = 4.6;
         return;
       }
 
-      const maxActive = Math.min(24, 9 + this.wave * 2);
+      const maxActive = Math.min(22, 9 + this.wave * 2);
       if (this.enemies.length >= maxActive) {
         this.spawnTimer = 0.7;
         return;
@@ -498,26 +656,26 @@
 
       const roll = Math.random();
       if (this.wave === 1) {
-        if (roll < 0.75) this.spawnPack('mote', M.randInt(3, 5));
-        else this.spawnPack('seeker', 1);
+        if (roll < 0.76) this.spawnPackNearPlayer('mote', M.randInt(3, 5));
+        else this.spawnPackNearPlayer('seeker', 1);
       } else if (this.wave === 2) {
-        if (roll < 0.42) this.spawnPack('mote', M.randInt(3, 5));
-        else if (roll < 0.68) this.spawnPack('seeker', M.randInt(1, 2));
-        else if (roll < 0.85) this.spawnPack('weaver', 1);
-        else this.spawnPack('splitter', 1);
+        if (roll < 0.42) this.spawnPackNearPlayer('mote', M.randInt(3, 5));
+        else if (roll < 0.68) this.spawnPackNearPlayer('seeker', M.randInt(1, 2));
+        else if (roll < 0.85) this.spawnPackNearPlayer('weaver', 1);
+        else this.spawnPackNearPlayer('splitter', 1);
       } else {
-        if (roll < 0.34) this.spawnPack('mote', M.randInt(4, 6));
-        else if (roll < 0.56) this.spawnPack('seeker', M.randInt(1, 2));
-        else if (roll < 0.74) this.spawnPack('weaver', 1);
-        else if (roll < 0.90) this.spawnPack('splitter', M.randInt(1, 2));
-        else this.spawnPack('aegis', 1);
+        if (roll < 0.34) this.spawnPackNearPlayer('mote', M.randInt(4, 6));
+        else if (roll < 0.56) this.spawnPackNearPlayer('seeker', M.randInt(1, 2));
+        else if (roll < 0.74) this.spawnPackNearPlayer('weaver', 1);
+        else if (roll < 0.90) this.spawnPackNearPlayer('splitter', M.randInt(1, 2));
+        else this.spawnPackNearPlayer('aegis', 1);
       }
 
-      this.spawnTimer = Math.max(0.95, 2.35 - this.wave * 0.14);
+      this.spawnTimer = Math.max(0.95, 2.25 - this.wave * 0.12);
     }
 
     // ---------------------------------------------------------
-    // 核心玩法一：时间弦采样与自交闭环坍缩
+    // 时间弦采样与闭环坍缩
     // ---------------------------------------------------------
     recordTrailPoint() {
       const p = this.player;
@@ -529,27 +687,20 @@
       }
 
       const prev = this.trail[this.trail.length - 1];
-      const dist = M.dist(prev.x, prev.y, p.x, p.y);
-      if (dist < 11) return;
+      const d = M.dist(prev.x, prev.y, p.x, p.y);
+      if (d < 13) return;
 
       const curr = { x: p.x, y: p.y, t: now };
 
-      // 检测新段 (prev -> curr) 是否与较早的弦段自交
-      if (this.trail.length >= 7) {
-        const checkLimit = this.trail.length - 6;
+      if (this.trail.length >= 6) {
+        const checkLimit = this.trail.length - 5;
         for (let i = checkLimit; i >= 0; i--) {
           const inter = M.segmentIntersect(prev, curr, this.trail[i], this.trail[i + 1]);
           if (inter) {
-            const poly = [
-              { x: inter.x, y: inter.y },
-              ...this.trail.slice(i + 1),
-              { x: inter.x, y: inter.y }
-            ];
-            poly.pop(); // 移除重复首尾点
+            const poly = [{ x: inter.x, y: inter.y }, ...this.trail.slice(i + 1)];
             const metrics = M.polygonMetrics(poly);
-            if (metrics.area >= 1200 && poly.length >= 5) {
+            if (metrics.area >= 1300 && poly.length >= 5) {
               this.triggerLoopCollapse(poly, metrics, false);
-              // 闭环后消耗旧弦，保留当前光梭位置重新织弦
               this.trail = [{ x: p.x, y: p.y, t: now }];
               return;
             }
@@ -567,148 +718,250 @@
       }
     }
 
+    triggerChainLightning(cx, cy, count) {
+      const sorted = this.enemies
+        .slice()
+        .sort((a, b) => M.distSq(a.x, a.y, cx, cy) - M.distSq(b.x, b.y, cx, cy))
+        .slice(0, count);
+      let prevX = cx;
+      let prevY = cy;
+      for (let i = 0; i < sorted.length; i++) {
+        const e = sorted[i];
+        if (M.dist(prevX, prevY, e.x, e.y) > 460) break;
+        this.particles.addBolt(prevX, prevY, e.x, e.y, '#5ef2ff');
+        prevX = e.x;
+        prevY = e.y;
+        this.damageEnemy(e, 1, 'loop');
+      }
+    }
+
     triggerLoopCollapse(poly, metrics, isSnapLoop = false) {
       const theme = CL.THEMES[this.themeKey] || CL.THEMES.aurora;
-      const { cx, cy, circularity, radius } = metrics;
+      const { cx, cy, circularity, radius, bounds } = metrics;
       const singLvl = this.relicLevel('singularity');
 
-      // 1. 引力奇点星纹：把环外附近敌人吸入环内
+      // 1. 引力奇点吸怪
       if (singLvl > 0) {
-        const pullR = radius + 110 + singLvl * 45;
+        const pullR = radius + 125 + singLvl * 50;
         for (let i = 0; i < this.enemies.length; i++) {
           const e = this.enemies[i];
-          const d = M.dist(e.x, e.y, cx, cy);
-          if (d < pullR && !M.pointInOrNearPolygon(e.x, e.y, poly, 16)) {
-            e.x = M.lerp(e.x, cx, 0.58);
-            e.y = M.lerp(e.y, cy, 0.58);
+          if (M.dist(e.x, e.y, cx, cy) < pullR && !M.pointInOrNearPolygon(e.x, e.y, poly, 16, bounds)) {
+            e.x = M.lerp(e.x, cx, 0.62);
+            e.y = M.lerp(e.y, cy, 0.62);
           }
         }
       }
 
-      // 2. 收集环内敌人、弹幕、Boss 节点与星髓
+      // 2. 判定环内敌怪
       const hitEnemies = [];
       for (let i = 0; i < this.enemies.length; i++) {
         const e = this.enemies[i];
-        if (M.pointInOrNearPolygon(e.x, e.y, poly, e.radius + 10)) {
+        if (M.pointInOrNearPolygon(e.x, e.y, poly, e.radius + 12, bounds)) {
           hitEnemies.push(e);
         }
       }
 
+      // 3. 判定环内场内机关（星耀陨核 / 共鸣星碑）
+      let propTriggered = 0;
+      for (let i = this.props.length - 1; i >= 0; i--) {
+        const pr = this.props[i];
+        if (M.pointInOrNearPolygon(pr.x, pr.y, poly, pr.radius + 14, bounds)) {
+          propTriggered++;
+          if (pr.kind === 'meteor') {
+            this.props.splice(i, 1);
+            this.particles.addRing(pr.x, pr.y, 280, '#ffb55a', 5, 0.6);
+            this.particles.burst(pr.x, pr.y, '#ffd97d', 28, 120, 380);
+            this.particles.addText(pr.x, pr.y - 24, '✦ 陨核星爆 ✦', '#ffb55a', 1.3);
+            this.ripples.add(pr.x, pr.y, 320, 26);
+            for (let j = this.enemies.length - 1; j >= 0; j--) {
+              if (M.dist(this.enemies[j].x, this.enemies[j].y, pr.x, pr.y) <= 280) {
+                this.damageEnemy(this.enemies[j], 2, 'loop');
+              }
+            }
+            for (let j = this.bullets.length - 1; j >= 0; j--) {
+              if (M.dist(this.bullets[j].x, this.bullets[j].y, pr.x, pr.y) <= 280) {
+                this.bullets.splice(j, 1);
+              }
+            }
+          } else if (pr.kind === 'obelisk') {
+            this.particles.addRing(pr.x, pr.y, 160, '#5ef2ff', 3.5, 0.45);
+            this.particles.addText(pr.x, pr.y - 24, '⚡ 星碑雷链 ⚡', '#5ef2ff', 1.2);
+            this.triggerChainLightning(pr.x, pr.y, 5);
+          }
+        }
+      }
+
+      // 4. 吞噬敌方弹幕
       let eatenBullets = 0;
       for (let i = this.bullets.length - 1; i >= 0; i--) {
         const b = this.bullets[i];
-        if (M.pointInOrNearPolygon(b.x, b.y, poly, b.radius + 10)) {
+        if (M.pointInOrNearPolygon(b.x, b.y, poly, b.radius + 10, bounds)) {
           eatenBullets++;
-          this.particles.burst(b.x, b.y, '#5ef2ff', 5, 50, 160, 1.5, 3);
+          this.particles.burst(b.x, b.y, '#5ef2ff', 4, 50, 140, 1.5, 3);
           this.bullets.splice(i, 1);
         }
       }
 
-      // 环内自动吸取星髓
+      // 5. 自动圈取异宝
       for (let i = this.pickups.length - 1; i >= 0; i--) {
         const pk = this.pickups[i];
-        if (M.pointInOrNearPolygon(pk.x, pk.y, poly, 20)) {
+        if (M.pointInOrNearPolygon(pk.x, pk.y, poly, 22, bounds)) {
           this.collectPickup(pk);
           this.pickups.splice(i, 1);
         }
       }
 
-      // Boss 节点与核心检测
+      // 6. Boss 判定（兼容星蚀构体与双子星渊）
       let bossHits = 0;
       if (this.boss) {
-        for (let i = 0; i < this.boss.nodes.length; i++) {
-          const n = this.boss.nodes[i];
-          if (n.alive && M.pointInOrNearPolygon(n.x, n.y, poly, n.radius + 14)) {
-            this.boss.damageNode(n, this);
-            bossHits++;
+        if (this.boss.kind === 'twin') {
+          const hit0 = M.pointInOrNearPolygon(this.boss.cores[0].x, this.boss.cores[0].y, poly, 34, bounds);
+          const hit1 = M.pointInOrNearPolygon(this.boss.cores[1].x, this.boss.cores[1].y, poly, 34, bounds);
+          if (hit0 && hit1) {
+            bossHits += 2;
+            const dead = this.boss.damageTwin(5, -1, true, this);
+            if (dead) this.onBossDefeated();
+          } else if (hit0 || hit1) {
+            bossHits += 1;
+            const dead = this.boss.damageTwin(3, hit0 ? 0 : 1, false, this);
+            if (dead) this.onBossDefeated();
           }
-        }
-        if (M.pointInOrNearPolygon(this.boss.x, this.boss.y, poly, this.boss.radius * 0.7)) {
-          const dmg = this.boss.isExposed ? 6 + Math.min(4, hitEnemies.length) : 2;
-          const dead = this.boss.damageCore(dmg, this);
-          bossHits++;
-          if (dead) this.onBossDefeated();
+        } else {
+          for (let i = 0; i < this.boss.nodes.length; i++) {
+            const n = this.boss.nodes[i];
+            if (n.alive && M.pointInOrNearPolygon(n.x, n.y, poly, n.radius + 14, bounds)) {
+              this.boss.damageNode(n, this);
+              bossHits++;
+            }
+          }
+          if (this.boss && M.pointInOrNearPolygon(this.boss.x, this.boss.y, poly, this.boss.radius * 0.72, bounds)) {
+            const dmg = this.boss.isExposed ? 6 + Math.min(4, hitEnemies.length) : 2;
+            const dead = this.boss.damageCore(dmg, this);
+            bossHits++;
+            if (dead) this.onBossDefeated();
+          }
         }
       }
 
-      const totalCaptured = hitEnemies.length + bossHits;
+      const totalCaptured = hitEnemies.length + bossHits + propTriggered;
       const activeImpact = totalCaptured > 0 || eatenBullets > 0;
 
-      // 视觉坍缩残影与网格波纹
       this.particles.addCollapse(
         poly,
         cx,
         cy,
-        activeImpact ? theme.accent1 : 'rgba(180,210,255,0.22)',
-        activeImpact ? theme.accent3 : 'rgba(180,210,255,0.45)',
-        activeImpact ? 0.44 : 0.26
+        activeImpact ? theme.accent1 : 'rgba(180,210,255,0.2)',
+        activeImpact ? theme.accent3 : 'rgba(180,210,255,0.42)',
+        activeImpact ? 0.42 : 0.24
       );
-      this.particles.implodeBurst(poly, cx, cy, activeImpact ? theme.accent3 : theme.accent1, activeImpact ? 30 : 12);
-      this.warpGrid.impulse(cx, cy, Math.max(180, radius * 2.1), activeImpact ? -310 : -110);
+      this.particles.implodeBurst(poly, cx, cy, activeImpact ? theme.accent3 : theme.accent1, activeImpact ? 20 : 8);
+      this.ripples.add(cx, cy, Math.max(190, radius * 1.9), activeImpact ? -22 : -8);
 
       if (!activeImpact) {
-        // 空闭环仅播放轻柔泛音
         this.audio.playGraze();
         return;
       }
 
-      // 命中结算！
       this.stats.loops++;
       this.stats.maxLoopCapture = Math.max(this.stats.maxLoopCapture, totalCaptured);
 
       const perfectRing = circularity >= 0.72 && totalCaptured >= 2;
-      this.combo = Math.min(25, this.combo + Math.max(1, totalCaptured));
+      this.combo = Math.min(30, this.combo + Math.max(1, totalCaptured));
       this.comboTimer = this.comboMaxTime;
 
-      // 击杀目标：单环多杀可一击击穿 Aegis 护盾，且 Splitter 闭环击杀不分裂
       const loopPower = totalCaptured >= 3 || perfectRing ? 2 : 1;
+      const novaLvl = this.relicLevel('chainNova');
+      let novaSpawned = 0;
+      const novaCap = 3 + novaLvl * 2;
+
       for (let i = 0; i < hitEnemies.length; i++) {
-        this.damageEnemy(hitEnemies[i], loopPower, 'loop');
+        const target = hitEnemies[i];
+        const killed = this.damageEnemy(target, loopPower, 'loop');
+        if (killed && novaLvl > 0 && novaSpawned < novaCap) {
+          this.spawnSpark(target.x, target.y);
+          novaSpawned++;
+        }
       }
 
-      // 吞噬弹幕的额外奖励与净化冲击波
       if (eatenBullets > 0) {
-        const bonus = eatenBullets * 85 * this.scoreMultiplier;
-        this.addScore(bonus);
+        this.addScore(eatenBullets * 90 * this.scoreMultiplier);
         this.particles.addText(cx, cy + 26, `吞噬弹幕 ×${eatenBullets}`, '#5ef2ff', 0.95);
       }
 
-      // 连环多杀加成
+      // 星运罗盘与单环高连杀异宝惊喜掉落
+      const fortuneLvl = this.relicLevel('fortuneStar');
+      const calmBoost = this.anomaly.id === 'calm' ? 1.15 : 1;
       if (totalCaptured >= 2 || isSnapLoop || perfectRing) {
-        const bonus = Math.round(totalCaptured * totalCaptured * 90 * (perfectRing ? 1.5 : 1) * this.scoreMultiplier);
+        const bonus = Math.round(
+          totalCaptured * totalCaptured * 95 * (perfectRing ? 1.5 : 1) * calmBoost *
+          (1 + fortuneLvl * 0.12 * totalCaptured) * this.scoreMultiplier
+        );
         this.addScore(bonus);
         let headline = isSnapLoop ? `折跃合围 ×${totalCaptured}` : `星环坍缩 ×${totalCaptured}`;
         if (perfectRing) headline = `✦ 完美星环 ×${totalCaptured} ✦`;
-        this.particles.addText(cx, cy - 16, headline, '#ffd97d', Math.min(1.55, 1.05 + totalCaptured * 0.08));
+        this.particles.addText(cx, cy - 16, headline, '#ffd97d', Math.min(1.5, 1.05 + totalCaptured * 0.08));
       }
 
-      // 顿帧、震屏、冲击波、音乐和弦
-      this.hitStop = Math.max(this.hitStop, Math.min(0.11, 0.035 + totalCaptured * 0.015));
-      this.addShake(Math.min(14, 4 + totalCaptured * 2.2));
-      this.particles.addRing(cx, cy, Math.max(110, radius * 1.45), theme.accent1, 3.5, 0.48);
+      // 单环 ≥ 5 目标或星运罗盘触发随机异宝掉落
+      const dropChance = (totalCaptured >= 5 ? 0.55 : totalCaptured >= 3 ? 0.12 : 0) * (1 + fortuneLvl * 0.35);
+      if (dropChance > 0 && Math.random() < dropChance) {
+        this.spawnPickup(cx, cy);
+      }
+
+      // 雷弦连锁星纹
+      const thunderLvl = this.relicLevel('thunderArc');
+      if (thunderLvl > 0 && (perfectRing || totalCaptured >= 3)) {
+        this.triggerChainLightning(cx, cy, 2 + thunderLvl);
+      }
+
+      // 极光护翼星纹：每累计 N 次有效闭环回血/净化
+      const wingLvl = this.relicLevel('auroraWing');
+      if (wingLvl > 0) {
+        this.wingLoopCounter++;
+        const need = Math.max(4, 7 - wingLvl * 2);
+        if (this.wingLoopCounter >= need) {
+          this.wingLoopCounter = 0;
+          this.particles.addRing(this.player.x, this.player.y, 220, '#5ef2ff', 4, 0.55);
+          if (this.player.hp < this.player.maxHp) {
+            this.player.hp++;
+            this.particles.addText(this.player.x, this.player.y - 34, '✧ 极光护翼 · 护盾修复 +1 ✧', '#5ef2ff', 1.15);
+          } else {
+            this.addScore(500 * this.scoreMultiplier);
+            this.particles.addText(this.player.x, this.player.y - 34, '✧ 极光净化波 ✧', '#5ef2ff', 1.1);
+          }
+          for (let j = this.bullets.length - 1; j >= 0; j--) {
+            if (M.dist(this.bullets[j].x, this.bullets[j].y, this.player.x, this.player.y) < 220) {
+              this.bullets.splice(j, 1);
+            }
+          }
+        }
+      }
+
+      this.hitStop = Math.max(this.hitStop, Math.min(0.09, 0.03 + totalCaptured * 0.012));
+      this.addShake(Math.min(13, 3.5 + totalCaptured * 2));
+      this.particles.addRing(cx, cy, Math.max(110, radius * 1.4), theme.accent1, 3.5, 0.45);
       if (totalCaptured >= 3) {
-        this.particles.addRing(cx, cy, Math.max(150, radius * 1.9), theme.accent3, 2.2, 0.62);
+        this.particles.addRing(cx, cy, Math.max(150, radius * 1.85), theme.accent3, 2.2, 0.58);
       }
       this.audio.playLoopCollapse(totalCaptured, this.combo, perfectRing);
 
-      // 余音双弦星纹：0.55s 后原地二次共振
+      // 余音双弦星纹
       const harmonicLvl = this.relicLevel('harmonic');
-      if (harmonicLvl > 0) {
+      if (harmonicLvl > 0 && this.pendingEchoes.length < 4) {
         this.pendingEchoes.push({
           cx,
           cy,
-          radius: Math.max(90, radius * (0.75 + harmonicLvl * 0.25)),
+          radius: Math.max(95, radius * (0.85 + harmonicLvl * 0.25)),
           delay: 0.55,
           timer: 0.55
         });
       }
 
-      // 若在本次闭环中捕获敌怪，略微缩减折跃冷却
       this.snapCooldown = Math.max(0, this.snapCooldown - 0.65);
     }
 
     // ---------------------------------------------------------
-    // 核心玩法二：时弦折跃（Echo Snap）——闪回斩裂 + 强行合围
+    // 时弦折跃
     // ---------------------------------------------------------
     triggerEchoSnap() {
       if (this.snapCooldown > 0 || this.trail.length < 5) return;
@@ -721,48 +974,59 @@
       const endY = tail.y;
 
       const prismLvl = this.relicLevel('prismBlade');
-      const slashWidth = prismLvl > 0 ? 44 : 24;
+      const slashWidth = prismLvl > 0 ? 46 : 26;
 
-      // 弦刃视觉与空间网格撕裂
-      this.particles.addSlash(startX, startY, endX, endY, theme.accent1, prismLvl > 0 ? 20 : 12, 0.36);
-      this.warpGrid.lineImpulse(startX, startY, endX, endY, 130, 220);
+      this.particles.addSlash(startX, startY, endX, endY, theme.accent1, prismLvl > 0 ? 18 : 11, 0.34);
+      this.ripples.add((startX + endX) * 0.5, (startY + endY) * 0.5, 220, 18);
+
+      // 相位残影星纹：在起点留下诱饵吸引怪群并在消散时爆炸
+      const decoyLvl = this.relicLevel('phantomDecoy');
+      if (decoyLvl > 0) {
+        if (this.decoys.length >= 3) this.decoys.shift();
+        this.decoys.push({ x: startX, y: startY, life: 2.2 + decoyLvl * 0.6 });
+      }
 
       let kills = 0;
-
-      // 1. 斩裂弦刃沿途所有敌人与弹幕
       for (let i = this.enemies.length - 1; i >= 0; i--) {
         const e = this.enemies[i];
-        const d = M.pointToSegmentDist(e.x, e.y, startX, startY, endX, endY);
-        if (d <= slashWidth + e.radius) {
+        if (M.pointToSegmentDist(e.x, e.y, startX, startY, endX, endY) <= slashWidth + e.radius) {
           if (this.damageEnemy(e, 1, 'snap')) kills++;
         }
       }
 
       for (let i = this.bullets.length - 1; i >= 0; i--) {
         const b = this.bullets[i];
-        const d = M.pointToSegmentDist(b.x, b.y, startX, startY, endX, endY);
-        if (d <= slashWidth + b.radius + 6) {
-          this.particles.burst(b.x, b.y, theme.accent1, 4, 40, 140, 1.5, 3);
+        if (M.pointToSegmentDist(b.x, b.y, startX, startY, endX, endY) <= slashWidth + b.radius + 6) {
           this.bullets.splice(i, 1);
         }
       }
 
       if (this.boss) {
-        for (let i = 0; i < this.boss.nodes.length; i++) {
-          const n = this.boss.nodes[i];
-          if (n.alive && M.pointToSegmentDist(n.x, n.y, startX, startY, endX, endY) <= slashWidth + n.radius) {
-            this.boss.damageNode(n, this);
-            kills++;
+        if (this.boss.kind === 'twin') {
+          for (let i = 0; i < 2; i++) {
+            const c = this.boss.cores[i];
+            if (M.pointToSegmentDist(c.x, c.y, startX, startY, endX, endY) <= slashWidth + c.radius) {
+              const dead = this.boss.damageTwin(2, i, false, this);
+              kills++;
+              if (dead) { this.onBossDefeated(); break; }
+            }
           }
-        }
-        if (M.pointToSegmentDist(this.boss.x, this.boss.y, startX, startY, endX, endY) <= slashWidth + this.boss.radius) {
-          const dead = this.boss.damageCore(this.boss.isExposed ? 4 : 1, this);
-          kills++;
-          if (dead) this.onBossDefeated();
+        } else {
+          for (let i = 0; i < this.boss.nodes.length; i++) {
+            const n = this.boss.nodes[i];
+            if (n.alive && M.pointToSegmentDist(n.x, n.y, startX, startY, endX, endY) <= slashWidth + n.radius) {
+              this.boss.damageNode(n, this);
+              kills++;
+            }
+          }
+          if (this.boss && M.pointToSegmentDist(this.boss.x, this.boss.y, startX, startY, endX, endY) <= slashWidth + this.boss.radius) {
+            const dead = this.boss.damageCore(this.boss.isExposed ? 4 : 1, this);
+            kills++;
+            if (dead) this.onBossDefeated();
+          }
         }
       }
 
-      // 折光斩波星纹：垂直两侧释放追踪星火
       if (prismLvl > 0) {
         const count = 2 + prismLvl * 2;
         for (let i = 0; i < count; i++) {
@@ -771,7 +1035,7 @@
         }
       }
 
-      // 2. 强行收口检测：若已有轨迹与这条折跃弦构成足够大的闭合多边形，立刻触发「折跃合围」闭环坍缩！
+      // 强行收口合围判定
       const snapPoly = this.trail.map((pt) => ({ x: pt.x, y: pt.y }));
       const snapMetrics = M.polygonMetrics(snapPoly);
       const prevKills = this.stats.kills;
@@ -780,38 +1044,38 @@
       }
       const loopKills = this.stats.kills - prevKills;
 
-      // 3. 光梭瞬移至弦尾并进入相移无敌帧
-      this.particles.burst(startX, startY, theme.accent2, 14, 70, 220);
+      this.particles.burst(startX, startY, theme.accent2, 12, 70, 210);
       this.player.x = endX;
       this.player.y = endY;
-      this.player.invuln = Math.max(this.player.invuln, 0.38 + this.relicLevel('aegisWeave') * 0.14);
-      this.particles.burst(endX, endY, theme.accent3, 18, 90, 260);
-      this.particles.addRing(endX, endY, 70, theme.accent3, 2.5, 0.34);
+      this.player.invuln = Math.max(this.player.invuln, 0.4 + this.relicLevel('aegisWeave') * 0.14);
+      this.particles.burst(endX, endY, theme.accent3, 14, 80, 240);
+      this.particles.addRing(endX, endY, 72, theme.accent3, 2.5, 0.34);
 
       this.trail = [{ x: endX, y: endY, t: this.time }];
 
       const totalHit = kills + loopKills;
       this.audio.playEchoSnap(totalHit);
-      this.addShake(totalHit > 0 ? 7.5 : 3.5);
+      this.addShake(totalHit > 0 ? 7 : 3.5);
 
-      if (totalHit > 0) {
-        // 击杀瞬间重置折跃冷却，鼓励行云流水连招！
+      if (totalHit > 0 || this.overclockTimer > 0) {
         this.snapCooldown = 0;
-        this.particles.addText(endX, endY - 26, '折跃刷新 ⚡', '#5ef2ff', 0.95);
+        if (totalHit > 0) this.particles.addText(endX, endY - 26, '折跃刷新 ⚡', '#5ef2ff', 0.95);
       } else {
-        this.snapCooldown = this.snapMaxCooldown;
+        this.snapCooldown = this.effectiveSnapMaxCd;
       }
     }
 
     get scoreMultiplier() {
-      return 1 + Math.min(4, this.combo * 0.15);
+      return 1 + Math.min(4.5, this.combo * 0.15);
     }
 
     addScore(points) {
       this.score += Math.round(points);
       if (this.score > this.bestScore) {
         this.bestScore = this.score;
-        localStorage.setItem('chrono_loom_best', String(this.bestScore));
+        try {
+          localStorage.setItem('chrono_loom_best', String(this.bestScore));
+        } catch (_) {}
       }
     }
 
@@ -822,48 +1086,47 @@
       enemy.hp -= dmg;
       enemy.hitFlash = 1;
       if (enemy.hp > 0) {
-        this.particles.burst(enemy.x, enemy.y, '#ffffff', 10, 60, 190);
-        this.particles.addText(enemy.x, enemy.y - 20, '破盾！', '#ffd97d', 0.9);
+        this.particles.burst(enemy.x, enemy.y, '#ffffff', 8, 60, 180);
+        this.particles.addText(enemy.x, enemy.y - 20, '破盾！', '#ffd97d', 0.92);
         this.audio.playHit(1.25);
         return false;
       }
 
-      // 击杀处理
       this.enemies.splice(idx, 1);
       this.stats.kills++;
-      if (!this.boss) this.waveProgress++;
+      if (!this.boss && enemy.type !== 'spirit') this.waveProgress++;
 
       const pts = enemy.score * this.scoreMultiplier * (source === 'loop' ? 1.25 : 1);
       this.addScore(pts);
-      this.particles.burst(enemy.x, enemy.y, enemy.color, 18, 80, 290);
-      this.warpGrid.impulse(enemy.x, enemy.y, 125, 115);
+      this.particles.burst(enemy.x, enemy.y, enemy.color, 14, 80, 260);
+      this.ripples.add(enemy.x, enemy.y, 120, 10);
 
-      // 裂变晶体机制：只有非闭环（例如折跃弦刃）击杀时才会分裂！
-      if (enemy.type === 'splitter' && source !== 'loop') {
-        for (let k = 0; k < 3; k++) {
-          const a = (k * Math.PI * 2) / 3 + Math.random() * 0.4;
-          const child = new CL.Enemy('mote', enemy.x + Math.cos(a) * 18, enemy.y + Math.sin(a) * 18, this.wave);
-          child.vx = Math.cos(a) * 200;
-          child.vy = Math.sin(a) * 200;
-          this.enemies.push(child);
-        }
-        this.particles.addText(enemy.x, enemy.y - 14, '裂变！需用闭环湮灭', '#5effb8', 0.85);
-      }
-
-      // 锚点壁垒被摧毁掉落星髓
-      if (enemy.type === 'aegis') {
+      // 流光星灵捕获大奖！
+      if (enemy.type === 'spirit') {
+        this.particles.addRing(enemy.x, enemy.y, 180, '#ffe875', 4, 0.6);
+        this.particles.addText(enemy.x, enemy.y - 28, '✦ 捕获流光星灵！天降异宝 ✦', '#ffe875', 1.25);
+        this.audio.playPickup();
         this.spawnPickup(enemy.x, enemy.y);
       }
 
-      // 超新星链星纹：环杀爆出追踪星火
-      const novaLvl = this.relicLevel('chainNova');
-      if (novaLvl > 0 && source === 'loop') {
-        for (let k = 0; k < 1 + novaLvl; k++) {
-          this.spawnSpark(enemy.x, enemy.y);
+      // 裂变晶体机制
+      if (enemy.type === 'splitter' && source !== 'loop') {
+        for (let k = 0; k < 3; k++) {
+          if (this.enemies.length >= 26) break;
+          const a = (k * Math.PI * 2) / 3 + Math.random() * 0.4;
+          const child = new CL.Enemy('mote', enemy.x + Math.cos(a) * 18, enemy.y + Math.sin(a) * 18, this.wave);
+          child.vx = Math.cos(a) * 190;
+          child.vy = Math.sin(a) * 190;
+          this.enemies.push(child);
         }
+        this.particles.addText(enemy.x, enemy.y - 14, '裂变！需以闭环湮灭', '#5effb8', 0.85);
       }
 
-      // 检测波次完成
+      // 锚点壁垒掉星髓
+      if (enemy.type === 'aegis') {
+        this.spawnPickup(enemy.x, enemy.y, 'aether');
+      }
+
       if (!this.boss && this.waveProgress >= this.waveQuota) {
         this.completeWave();
       }
@@ -874,79 +1137,97 @@
       if (!this.boss) return;
       const bx = this.boss.x;
       const by = this.boss.y;
-      this.addScore(3500 * this.boss.tier * this.scoreMultiplier);
-      this.particles.burst(bx, by, '#ffd97d', 70, 120, 480, 3, 7);
-      this.particles.burst(bx, by, '#ff5b7f', 45, 90, 380, 2.5, 6);
-      this.particles.addRing(bx, by, 420, '#ffd97d', 6, 0.9);
-      this.particles.addRing(bx, by, 300, '#5ef2ff', 4, 0.72);
-      this.warpGrid.impulse(bx, by, 520, 460);
-      this.addShake(18);
-      this.hitStop = 0.16;
+      const tier = this.boss.tier;
+      this.addScore(3800 * tier * this.scoreMultiplier);
+      this.particles.burst(bx, by, '#ffd97d', 42, 120, 420, 3, 6.5);
+      this.particles.burst(bx, by, '#ff5b7f', 30, 90, 340, 2.5, 5.5);
+      this.particles.addRing(bx, by, 380, '#ffd97d', 6, 0.85);
+      this.particles.addRing(bx, by, 260, '#5ef2ff', 4, 0.65);
+      this.ripples.add(bx, by, 440, 34);
+      this.addShake(16);
+      this.hitStop = 0.14;
       this.audio.playFanfare(false);
 
-      // 清空场上弹幕并恢复 1 点护盾
       this.bullets.length = 0;
       this.player.hp = Math.min(this.player.maxHp, this.player.hp + 1);
       this.boss = null;
-      this.dom.bossBar.classList.add('hidden');
       this.completeWave();
     }
 
     completeWave() {
-      // 清空残余敌方弹幕，柔和过渡到星纹选择
       this.bullets.length = 0;
-      this.enemies.forEach((e) => this.particles.burst(e.x, e.y, e.color, 10, 60, 180));
       this.enemies.length = 0;
+      this.props.length = 0;
       this.trail = [{ x: this.player.x, y: this.player.y, t: this.time }];
       this.openRelicChoice();
     }
 
     collectPickup(pk) {
+      const spec = CL.PICKUP_TYPES[pk.kind] || CL.PICKUP_TYPES.aether;
       this.audio.playPickup();
-      this.particles.burst(pk.x, pk.y, '#ffd97d', 24, 80, 240);
-      this.particles.addRing(pk.x, pk.y, 130, '#ffd97d', 3, 0.5);
-      if (this.player.hp < this.player.maxHp) {
-        this.player.hp++;
-        this.particles.addText(pk.x, pk.y - 16, '星环护盾 +1', '#ffd97d', 1.15);
-      } else {
-        this.addScore(600 * this.scoreMultiplier);
-        this.particles.addText(pk.x, pk.y - 16, '星髓过载 +600', '#ffd97d', 1.15);
+      this.particles.burst(pk.x, pk.y, spec.color, 20, 80, 240);
+      this.particles.addRing(pk.x, pk.y, 150, spec.color, 3, 0.5);
+
+      if (pk.kind === 'aether') {
+        if (this.player.hp < this.player.maxHp) {
+          this.player.hp++;
+          this.particles.addText(pk.x, pk.y - 18, '星髓结晶 · 护盾 +1', spec.color, 1.15);
+        } else {
+          this.addScore(700 * this.scoreMultiplier);
+          this.particles.addText(pk.x, pk.y - 18, '星髓过载 +700', spec.color, 1.15);
+        }
+      } else if (pk.kind === 'freeze') {
+        this.freezeTimer = Math.max(this.freezeTimer, 3.8);
+        this.particles.addText(pk.x, pk.y - 18, '时流沙漏 · 全屏凝滞！', spec.color, 1.2);
+      } else if (pk.kind === 'overclock') {
+        this.overclockTimer = Math.max(this.overclockTimer, 6.0);
+        this.snapCooldown = 0;
+        this.particles.addText(pk.x, pk.y - 18, '虹光超频 · 无限折跃！', spec.color, 1.2);
+      } else if (pk.kind === 'magnet') {
+        const tx = this.player.x + Math.cos(this.player.angle) * 140;
+        const ty = this.player.y + Math.sin(this.player.angle) * 140;
+        for (let i = 0; i < this.enemies.length; i++) {
+          const e = this.enemies[i];
+          if (M.dist(e.x, e.y, this.player.x, this.player.y) < 520) {
+            e.x = M.lerp(e.x, tx, 0.72);
+            e.y = M.lerp(e.y, ty, 0.72);
+          }
+        }
+        this.particles.addRing(tx, ty, 200, spec.color, 3, 0.5);
+        this.particles.addText(tx, ty - 20, '聚星磁核 · 敌群聚拢！', spec.color, 1.2);
       }
-      this.syncHUD();
+      this.syncHUD(true);
     }
 
     damagePlayer() {
       if (this.player.invuln > 0) return;
       this.player.hp--;
-      this.player.invuln = 1.45;
+      this.player.invuln = 1.5;
       this.combo = Math.floor(this.combo * 0.4);
       this.damageFlash = 1.0;
-      this.addShake(13);
-      this.hitStop = 0.08;
+      this.addShake(12);
+      this.hitStop = 0.07;
       this.audio.playDamage();
-      this.warpGrid.impulse(this.player.x, this.player.y, 260, 280);
-      this.particles.burst(this.player.x, this.player.y, '#ff5b7f', 32, 90, 320);
-      this.particles.addRing(this.player.x, this.player.y, 160, '#ff5b7f', 4, 0.45);
+      this.ripples.add(this.player.x, this.player.y, 260, 26);
+      this.particles.burst(this.player.x, this.player.y, '#ff5b7f', 24, 90, 300);
+      this.particles.addRing(this.player.x, this.player.y, 170, '#ff5b7f', 4, 0.45);
 
-      // 震退近身敌怪与弹幕，避免连续秒杀
       for (let i = this.bullets.length - 1; i >= 0; i--) {
-        if (M.dist(this.bullets[i].x, this.bullets[i].y, this.player.x, this.player.y) < 160) {
+        if (M.dist(this.bullets[i].x, this.bullets[i].y, this.player.x, this.player.y) < 180) {
           this.bullets.splice(i, 1);
         }
       }
       for (let i = 0; i < this.enemies.length; i++) {
         const e = this.enemies[i];
         const d = M.dist(e.x, e.y, this.player.x, this.player.y) || 1;
-        if (d < 170) {
-          e.vx = ((e.x - this.player.x) / d) * 320;
-          e.vy = ((e.y - this.player.y) / d) * 320;
+        if (d < 190) {
+          e.vx = ((e.x - this.player.x) / d) * 340;
+          e.vy = ((e.y - this.player.y) / d) * 340;
         }
       }
 
-      this.syncHUD();
-      if (this.player.hp <= 0) {
-        this.triggerGameOver();
-      }
+      this.syncHUD(true);
+      if (this.player.hp <= 0) this.triggerGameOver();
     }
 
     triggerGameOver() {
@@ -956,15 +1237,15 @@
       if (this.dom.mobileSnapBtn) this.dom.mobileSnapBtn.classList.add('hidden');
 
       let rank = '星尘初醒';
-      if (this.score >= 40000) rank = '永恒织界者';
-      else if (this.score >= 22000) rank = '星穹司律';
-      else if (this.score >= 10000) rank = '时弦大师';
-      else if (this.score >= 3500) rank = '极光织手';
+      if (this.score >= 45000) rank = '永恒织界者';
+      else if (this.score >= 25000) rank = '星穹司律';
+      else if (this.score >= 12000) rank = '时弦大师';
+      else if (this.score >= 4000) rank = '极光织手';
 
       this.dom.gameoverRank.textContent = rank;
       this.dom.finalScore.textContent = this.score.toLocaleString();
       this.dom.finalBest.textContent = this.bestScore.toLocaleString();
-      this.dom.finalWave.textContent = M.toRoman(this.wave);
+      this.dom.finalWave.textContent = `第 ${this.wave} 纪`;
       this.dom.finalMaxLoop.textContent = String(this.stats.maxLoopCapture);
       this.dom.finalLoops.textContent = String(this.stats.loops);
       this.dom.finalKills.textContent = String(this.stats.kills);
@@ -979,35 +1260,55 @@
     }
 
     // ---------------------------------------------------------
-    // 更新与主循环
+    // 相机平滑跟随 + 自动演示 + 游戏主循环
     // ---------------------------------------------------------
+    updateCamera(dt) {
+      const targetZoom = this.computeTargetZoom();
+      this.camera.zoom = M.lerp(this.camera.zoom, targetZoom, Math.min(1, dt * 6));
+
+      // 稍微向光梭行进方向前瞻，提升绕敌与拉扯视野
+      const lookX = this.player.x + this.player.vx * 0.16;
+      const lookY = this.player.y + this.player.vy * 0.16;
+
+      // 计算安全钳位，避免相机越出星穹结界太远看到过多空黑边
+      const visHalfW = (this.viewW * 0.5) / this.camera.zoom;
+      const visHalfH = (this.viewH * 0.5) / this.camera.zoom;
+      const boundX = Math.max(0, this.worldRadius + 90 - visHalfW);
+      const boundY = Math.max(0, this.worldRadius + 90 - visHalfH);
+
+      const clampedX = M.clamp(lookX, -boundX, boundX);
+      const clampedY = M.clamp(lookY, -boundY, boundY);
+
+      this.camera.x = M.lerp(this.camera.x, clampedX, Math.min(1, dt * 6.5));
+      this.camera.y = M.lerp(this.camera.y, clampedY, Math.min(1, dt * 6.5));
+    }
+
     updateDemo(dt) {
-      // 主菜单背景自动优雅画利萨如曲线，周期性自然闭环并绽放星云！
-      this.demoAngle += dt * 1.15;
-      const cx = this.width * 0.5;
-      const cy = this.height * 0.5;
-      const rx = Math.min(this.width * 0.42, 460);
-      const ry = Math.min(this.height * 0.38, 340);
-      const tx = cx + Math.sin(this.demoAngle * 1.25) * rx;
-      const ty = cy + Math.sin(this.demoAngle * 1.9 + 0.6) * ry;
+      this.demoAngle += dt * 1.1;
+      const rx = 380;
+      const ry = 270;
+      const tx = Math.sin(this.demoAngle * 1.25) * rx;
+      const ty = Math.sin(this.demoAngle * 1.9 + 0.6) * ry;
       this.player.angle = Math.atan2(ty - this.player.y, tx - this.player.x);
       this.player.x = M.lerp(this.player.x, tx, Math.min(1, dt * 8));
       this.player.y = M.lerp(this.player.y, ty, Math.min(1, dt * 8));
+      this.camera.x = M.lerp(this.camera.x, 0, Math.min(1, dt * 4));
+      this.camera.y = M.lerp(this.camera.y, 0, Math.min(1, dt * 4));
+      this.camera.zoom = M.lerp(this.camera.zoom, this.computeTargetZoom(), Math.min(1, dt * 4));
 
       const prev = this.trail[this.trail.length - 1];
-      if (!prev || M.dist(prev.x, prev.y, this.player.x, this.player.y) >= 12) {
+      if (!prev || M.dist(prev.x, prev.y, this.player.x, this.player.y) >= 13) {
         this.trail.push({ x: this.player.x, y: this.player.y, t: this.time });
       }
-      while (this.trail.length > 96) this.trail.shift();
+      while (this.trail.length > 82) this.trail.shift();
 
-      // 周期性释放璀璨的星象波纹与星尘
-      if (Math.random() < dt * 0.85) {
+      if (Math.random() < dt * 0.75) {
         const theme = CL.THEMES[this.themeKey] || CL.THEMES.aurora;
-        this.particles.addRing(this.player.x, this.player.y, 170, theme.accent1, 2.5, 0.85);
-        this.particles.burst(this.player.x, this.player.y, theme.accent3, 8, 40, 150, 1.5, 3.5);
-        this.warpGrid.impulse(this.player.x, this.player.y, 240, -180);
+        this.particles.addRing(this.player.x, this.player.y, 170, theme.accent1, 2.5, 0.8);
+        this.particles.burst(this.player.x, this.player.y, theme.accent3, 6, 40, 140, 1.5, 3.2);
+        this.ripples.add(this.player.x, this.player.y, 240, -14);
       }
-      this.warpGrid.update(dt);
+      this.ripples.update(dt);
       this.particles.update(dt);
     }
 
@@ -1016,8 +1317,7 @@
       const maxSpeed = this.playerBaseSpeed;
 
       if (this.inputMode === 'keyboard') {
-        let ix = 0;
-        let iy = 0;
+        let ix = 0, iy = 0;
         if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) iy -= 1;
         if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) iy += 1;
         if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) ix -= 1;
@@ -1033,11 +1333,12 @@
           p.vx *= Math.pow(0.002, dt);
           p.vy *= Math.pow(0.002, dt);
         }
-      } else {
-        const dx = this.mouse.x - p.x;
-        const dy = this.mouse.y - p.y;
+      } else if (this.pointerActive) {
+        const targetW = this.screenToWorld(this.pointerScreen.x, this.pointerScreen.y);
+        const dx = targetW.x - p.x;
+        const dy = targetW.y - p.y;
         const d = Math.hypot(dx, dy);
-        if (d > 3) {
+        if (d > 4) {
           const desiredSpd = Math.min(maxSpeed, d * 9.5);
           const tvx = (dx / d) * desiredSpd;
           const tvy = (dy / d) * desiredSpd;
@@ -1048,10 +1349,22 @@
           p.vx *= Math.pow(0.001, dt);
           p.vy *= Math.pow(0.001, dt);
         }
+      } else {
+        p.vx *= Math.pow(0.004, dt);
+        p.vy *= Math.pow(0.004, dt);
       }
 
-      p.x = M.clamp(p.x + p.vx * dt, 18, this.width - 18);
-      p.y = M.clamp(p.y + p.vy * dt, 18, this.height - 18);
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+
+      // 限制在圆形星穹结界内
+      const maxR = this.worldRadius - p.radius - 8;
+      const distC = Math.hypot(p.x, p.y);
+      if (distC > maxR) {
+        p.x = (p.x / distC) * maxR;
+        p.y = (p.y / distC) * maxR;
+      }
+
       if (p.invuln > 0) p.invuln = Math.max(0, p.invuln - dt);
 
       this.recordTrailPoint();
@@ -1061,10 +1374,10 @@
     triggerGraze(x, y) {
       this.audio.playGraze();
       this.addScore(45 * this.scoreMultiplier);
-      this.particles.burst(x, y, '#5ef2ff', 5, 40, 120, 1.5, 2.5);
+      this.particles.burst(x, y, '#5ef2ff', 4, 40, 110, 1.5, 2.5);
       const dilateLvl = this.relicLevel('chronoDilate');
       if (dilateLvl > 0) {
-        this.dilateTimer = Math.max(this.dilateTimer, 0.65 + dilateLvl * 0.25);
+        this.dilateTimer = Math.max(this.dilateTimer, 0.7 + dilateLvl * 0.28);
       }
     }
 
@@ -1081,7 +1394,10 @@
       }
 
       if (this.dilateTimer > 0) this.dilateTimer = Math.max(0, this.dilateTimer - rawDt);
-      const worldDt = this.dilateTimer > 0 ? rawDt * 0.56 : rawDt;
+      if (this.freezeTimer > 0) this.freezeTimer = Math.max(0, this.freezeTimer - rawDt);
+      if (this.overclockTimer > 0) this.overclockTimer = Math.max(0, this.overclockTimer - rawDt);
+
+      const worldDt = this.freezeTimer > 0 ? rawDt * 0.08 : this.dilateTimer > 0 ? rawDt * 0.54 : rawDt;
 
       this.shake = Math.max(0, this.shake - rawDt * 28);
       this.damageFlash = Math.max(0, this.damageFlash - rawDt * 2.6);
@@ -1092,13 +1408,34 @@
         if (this.comboTimer <= 0) this.combo = 0;
       }
 
-      // 玩家不受局部时缓减速（享受子弹时间优势！）
       this.updatePlayer(rawDt);
+      this.updateCamera(rawDt);
+      this.spawnWaveContent(worldDt);
 
-      // 刷怪
-      this.spawnWaveEnemies(worldDt);
+      // 更新场内机关
+      for (let i = this.props.length - 1; i >= 0; i--) {
+        this.props[i].life -= worldDt;
+        if (this.props[i].life <= 0) this.props.splice(i, 1);
+      }
 
-      // 更新滞后余音双弦（Harmonic Echo）
+      // 更新相位残影诱饵
+      for (let i = this.decoys.length - 1; i >= 0; i--) {
+        const d = this.decoys[i];
+        d.life -= rawDt;
+        if (d.life <= 0) {
+          this.decoys.splice(i, 1);
+          this.particles.addRing(d.x, d.y, 145, '#b983ff', 3.5, 0.45);
+          this.particles.burst(d.x, d.y, '#b983ff', 18, 90, 260);
+          this.audio.playHit(1.3);
+          for (let j = this.enemies.length - 1; j >= 0; j--) {
+            if (M.dist(this.enemies[j].x, this.enemies[j].y, d.x, d.y) <= 145) {
+              this.damageEnemy(this.enemies[j], 1, 'loop');
+            }
+          }
+        }
+      }
+
+      // 余音双弦
       for (let i = this.pendingEchoes.length - 1; i >= 0; i--) {
         const echo = this.pendingEchoes[i];
         echo.timer -= worldDt;
@@ -1106,7 +1443,7 @@
           this.pendingEchoes.splice(i, 1);
           const theme = CL.THEMES[this.themeKey] || CL.THEMES.aurora;
           this.particles.addRing(echo.cx, echo.cy, echo.radius, theme.accent3, 3.2, 0.45);
-          this.warpGrid.impulse(echo.cx, echo.cy, echo.radius * 1.4, 210);
+          this.ripples.add(echo.cx, echo.cy, echo.radius * 1.4, 18);
           this.audio.playHit(1.45);
           for (let j = this.enemies.length - 1; j >= 0; j--) {
             if (M.dist(this.enemies[j].x, this.enemies[j].y, echo.cx, echo.cy) <= echo.radius) {
@@ -1121,11 +1458,18 @@
         }
       }
 
-      // 更新敌人与擦弹/碰撞检测
+      // 敌怪追踪目标（有相位残影时吸引普通怪群）
+      const aggroTarget = this.decoys.length > 0 ? this.decoys[this.decoys.length - 1] : this.player;
+
       for (let i = this.enemies.length - 1; i >= 0; i--) {
         const e = this.enemies[i];
-        e.update(worldDt, this.player, this);
-        if (e.spawnAlpha < 0.85) continue;
+        e.update(worldDt, e.type === 'spirit' ? this.player : aggroTarget, this);
+        if (e.type === 'spirit' && e.escapeLife <= 0) {
+          this.particles.burst(e.x, e.y, '#ffe875', 10, 40, 140);
+          this.enemies.splice(i, 1);
+          continue;
+        }
+        if (e.spawnAlpha < 0.85 || e.type === 'spirit') continue;
 
         const d = M.dist(e.x, e.y, this.player.x, this.player.y);
         if (d < e.radius + this.player.radius - 2) {
@@ -1136,48 +1480,52 @@
         }
       }
 
-      // 更新 Boss
+      // Boss 更新与碰撞
       if (this.boss) {
         this.boss.update(worldDt, this.player, this);
-        const bd = M.dist(this.boss.x, this.boss.y, this.player.x, this.player.y);
-        if (bd < this.boss.radius + this.player.radius) {
-          this.damagePlayer();
-        }
-        // 外环节点碰撞
-        for (let i = 0; i < this.boss.nodes.length; i++) {
-          const n = this.boss.nodes[i];
-          if (n.alive && M.dist(n.x, n.y, this.player.x, this.player.y) < n.radius + this.player.radius) {
+        if (this.boss.kind === 'twin') {
+          for (let i = 0; i < 2; i++) {
+            const c = this.boss.cores[i];
+            if (M.dist(c.x, c.y, this.player.x, this.player.y) < c.radius + this.player.radius) {
+              this.damagePlayer();
+            }
+          }
+        } else {
+          if (M.dist(this.boss.x, this.boss.y, this.player.x, this.player.y) < this.boss.radius + this.player.radius) {
             this.damagePlayer();
           }
-        }
-        // 激光命中判定
-        if (this.boss.beamState === 'fire') {
-          const maxLen = Math.hypot(this.width, this.height);
-          for (let i = 0; i < 4; i++) {
-            const a = this.boss.beamAngle + (i * Math.PI) / 2;
-            const d = M.pointToSegmentDist(
-              this.player.x,
-              this.player.y,
-              this.boss.x,
-              this.boss.y,
-              this.boss.x + Math.cos(a) * maxLen,
-              this.boss.y + Math.sin(a) * maxLen
-            );
-            if (d < this.player.radius + 7) {
+          for (let i = 0; i < this.boss.nodes.length; i++) {
+            const n = this.boss.nodes[i];
+            if (n.alive && M.dist(n.x, n.y, this.player.x, this.player.y) < n.radius + this.player.radius) {
               this.damagePlayer();
-              break;
+            }
+          }
+          if (this.boss.beamState === 'fire') {
+            const maxLen = this.worldRadius * 2.1;
+            for (let i = 0; i < 4; i++) {
+              const a = this.boss.beamAngle + (i * Math.PI) / 2;
+              const d = M.pointToSegmentDist(
+                this.player.x, this.player.y,
+                this.boss.x, this.boss.y,
+                this.boss.x + Math.cos(a) * maxLen,
+                this.boss.y + Math.sin(a) * maxLen
+              );
+              if (d < this.player.radius + 7) {
+                this.damagePlayer();
+                break;
+              }
             }
           }
         }
       }
 
-      // 更新敌方弹幕
+      // 敌方弹幕
       for (let i = this.bullets.length - 1; i >= 0; i--) {
         const b = this.bullets[i];
         b.x += b.vx * worldDt;
         b.y += b.vy * worldDt;
         b.life -= worldDt;
-        if (b.life <= 0 || b.x < -30 || b.x > this.width + 30 || b.y < -30 || b.y > this.height + 30) {
+        if (b.life <= 0 || Math.hypot(b.x, b.y) > this.worldRadius + 40) {
           this.bullets.splice(i, 1);
           continue;
         }
@@ -1191,7 +1539,7 @@
         }
       }
 
-      // 更新友方追踪星火
+      // 追踪星火
       for (let i = this.sparks.length - 1; i >= 0; i--) {
         const s = this.sparks[i];
         s.life -= rawDt;
@@ -1209,17 +1557,21 @@
           const a = Math.atan2(target.y - s.y, target.x - s.x);
           s.vx += (Math.cos(a) * 460 - s.vx) * Math.min(1, rawDt * 8);
           s.vy += (Math.sin(a) * 460 - s.vy) * Math.min(1, rawDt * 8);
-          if (bestD < target.radius + 8) {
+          if (bestD < target.radius + 9) {
             this.damageEnemy(target, 1, 'spark');
             this.sparks.splice(i, 1);
             continue;
           }
         } else if (this.boss) {
-          const a = Math.atan2(this.boss.y - s.y, this.boss.x - s.x);
+          const tx = this.boss.kind === 'twin' ? this.boss.cores[0].x : this.boss.x;
+          const ty = this.boss.kind === 'twin' ? this.boss.cores[0].y : this.boss.y;
+          const a = Math.atan2(ty - s.y, tx - s.x);
           s.vx += (Math.cos(a) * 460 - s.vx) * Math.min(1, rawDt * 8);
           s.vy += (Math.sin(a) * 460 - s.vy) * Math.min(1, rawDt * 8);
-          if (M.dist(s.x, s.y, this.boss.x, this.boss.y) < this.boss.radius + 8) {
-            const dead = this.boss.damageCore(1, this);
+          if (M.dist(s.x, s.y, tx, ty) < 38) {
+            const dead = this.boss.kind === 'twin'
+              ? this.boss.damageTwin(1, 0, false, this)
+              : this.boss.damageCore(1, this);
             this.sparks.splice(i, 1);
             if (dead) this.onBossDefeated();
             continue;
@@ -1229,7 +1581,7 @@
         s.y += s.vy * rawDt;
       }
 
-      // 更新星髓拾取物
+      // 场内异宝
       for (let i = this.pickups.length - 1; i >= 0; i--) {
         const pk = this.pickups[i];
         pk.life -= rawDt;
@@ -1238,99 +1590,174 @@
           continue;
         }
         const d = M.dist(pk.x, pk.y, this.player.x, this.player.y);
-        if (d < 110) {
-          pk.x = M.lerp(pk.x, this.player.x, rawDt * 6);
-          pk.y = M.lerp(pk.y, this.player.y, rawDt * 6);
+        if (d < 130) {
+          pk.x = M.lerp(pk.x, this.player.x, rawDt * 6.5);
+          pk.y = M.lerp(pk.y, this.player.y, rawDt * 6.5);
         }
-        if (d < 24) {
+        if (d < 26) {
           this.collectPickup(pk);
           this.pickups.splice(i, 1);
         }
       }
 
-      this.warpGrid.update(rawDt);
+      this.ripples.update(rawDt);
       this.particles.update(rawDt);
-      this.syncHUD();
+
+      // 节流同步 DOM（每 70ms 最多一次，彻底消除手机端 DOM 重排卡顿）
+      this.hudSyncAccum += rawDt;
+      if (this.hudSyncAccum >= 0.07) {
+        this.hudSyncAccum = 0;
+        this.syncHUD(false);
+      }
     }
 
-    syncHUD() {
-      // HP 格
-      if (this.dom.hpPips.childElementCount !== this.player.maxHp) {
-        this.dom.hpPips.innerHTML = '';
-        for (let i = 0; i < this.player.maxHp; i++) {
-          const pip = document.createElement('div');
-          pip.className = 'hp-pip';
-          this.dom.hpPips.appendChild(pip);
+    syncHUD(force = false) {
+      const c = this.hudCache;
+
+      // 护盾格
+      const hpKey = `${this.player.hp}/${this.player.maxHp}`;
+      if (force || c.hpKey !== hpKey) {
+        c.hpKey = hpKey;
+        if (this.dom.hpPips.childElementCount !== this.player.maxHp) {
+          this.dom.hpPips.innerHTML = '';
+          for (let i = 0; i < this.player.maxHp; i++) {
+            const pip = document.createElement('div');
+            pip.className = 'hp-pip';
+            this.dom.hpPips.appendChild(pip);
+          }
+        }
+        const children = this.dom.hpPips.children;
+        for (let i = 0; i < children.length; i++) {
+          children[i].classList.toggle('active', i < this.player.hp);
         }
       }
-      Array.from(this.dom.hpPips.children).forEach((el, idx) => {
-        el.classList.toggle('active', idx < this.player.hp);
-      });
 
-      this.dom.waveDisplay.textContent = M.toRoman(this.wave);
+      // 星纪与天象
+      const waveText = `第 ${this.wave} 纪`;
+      if (force || c.waveText !== waveText) {
+        c.waveText = waveText;
+        this.dom.waveDisplay.textContent = waveText;
+      }
+      const anomText = `天象 · ${this.anomaly.name}`;
+      if (force || c.anomText !== anomText) {
+        c.anomText = anomText;
+        this.dom.anomalyPill.textContent = anomText;
+      }
+
       const wavePct = this.boss
-        ? (1 - this.boss.hp / this.boss.maxHp) * 100
-        : Math.min(100, (this.waveProgress / Math.max(1, this.waveQuota)) * 100);
-      this.dom.waveBarFill.style.width = `${wavePct.toFixed(1)}%`;
+        ? Math.round((1 - this.boss.hp / this.boss.maxHp) * 100)
+        : Math.min(100, Math.round((this.waveProgress / Math.max(1, this.waveQuota)) * 100));
+      if (force || c.wavePct !== wavePct) {
+        c.wavePct = wavePct;
+        this.dom.waveBarFill.style.width = `${wavePct}%`;
+      }
 
       // 星纹栏
-      const ownedKeys = Object.keys(this.relics);
-      if (this.dom.relicTray.childElementCount !== ownedKeys.length) {
+      const relicKeys = Object.keys(this.relics);
+      const relicSig = relicKeys.map((k) => `${k}:${this.relics[k]}`).join(',');
+      if (force || c.relicSig !== relicSig) {
+        c.relicSig = relicSig;
         this.dom.relicTray.innerHTML = '';
-        ownedKeys.forEach((id) => {
+        relicKeys.forEach((id) => {
           const def = CL.RELIC_POOL.find((r) => r.id === id);
           if (!def) return;
           const chip = document.createElement('div');
           chip.className = 'relic-chip';
           chip.textContent = def.icon;
-          chip.title = `${def.name} Lv.${this.relics[id]}`;
+          chip.title = `${def.name} ${this.relics[id]} 级`;
           this.dom.relicTray.appendChild(chip);
         });
       }
 
       // Boss 血条
       if (this.boss) {
-        this.dom.bossBar.classList.remove('hidden');
-        this.dom.bossFill.style.width = `${((this.boss.hp / this.boss.maxHp) * 100).toFixed(1)}%`;
-        this.dom.bossPhase.textContent = this.boss.isExposed
-          ? `CORE EXPOSED · ${this.boss.exposedTimer.toFixed(1)}s`
-          : `ORBITAL NODES: ${this.boss.aliveNodeCount}`;
-      } else {
+        if (c.bossVis !== true) {
+          c.bossVis = true;
+          this.dom.bossBar.classList.remove('hidden');
+        }
+        const bName = this.boss.name;
+        if (c.bName !== bName) { c.bName = bName; this.dom.bossName.textContent = bName; }
+        const bPct = Math.round((this.boss.hp / this.boss.maxHp) * 100);
+        if (c.bPct !== bPct) { c.bPct = bPct; this.dom.bossFill.style.width = `${bPct}%`; }
+        const bPhase = this.boss.getStatusText();
+        if (c.bPhase !== bPhase) { c.bPhase = bPhase; this.dom.bossPhase.textContent = bPhase; }
+      } else if (c.bossVis !== false) {
+        c.bossVis = false;
         this.dom.bossBar.classList.add('hidden');
       }
 
+      // 临时异宝增益栏
+      const buffs = [];
+      if (this.freezeTimer > 0) buffs.push(`时流凝滞 ${this.freezeTimer.toFixed(1)}秒`);
+      if (this.overclockTimer > 0) buffs.push(`虹光超频 ${this.overclockTimer.toFixed(1)}秒`);
+      const buffSig = buffs.join('|');
+      if (force || c.buffSig !== buffSig) {
+        c.buffSig = buffSig;
+        this.dom.buffBar.innerHTML = buffs.map((b) => `<span class="buff-tag">${b}</span>`).join('');
+      }
+
       // 分数与连击
-      this.dom.scoreDisplay.textContent = this.score.toLocaleString();
+      if (force || c.score !== this.score) {
+        c.score = this.score;
+        this.dom.scoreDisplay.textContent = this.score.toLocaleString();
+      }
       if (this.combo > 1) {
-        this.dom.comboBadge.classList.remove('hidden');
-        this.dom.comboMult.textContent = `×${this.scoreMultiplier.toFixed(2)}`;
-        this.dom.comboTag.textContent = `${this.combo} RESONANCE`;
-        this.dom.comboTimerFill.style.width = `${Math.max(0, (this.comboTimer / this.comboMaxTime) * 100).toFixed(1)}%`;
-      } else {
+        if (c.comboVis !== true) {
+          c.comboVis = true;
+          this.dom.comboBadge.classList.remove('hidden');
+        }
+        const multTxt = `×${this.scoreMultiplier.toFixed(2)}`;
+        if (c.multTxt !== multTxt) { c.multTxt = multTxt; this.dom.comboMult.textContent = multTxt; }
+        const tagTxt = `${this.combo} 连击共鸣`;
+        if (c.tagTxt !== tagTxt) { c.tagTxt = tagTxt; this.dom.comboTag.textContent = tagTxt; }
+        const ctPct = Math.max(0, Math.round((this.comboTimer / this.comboMaxTime) * 100));
+        if (c.ctPct !== ctPct) { c.ctPct = ctPct; this.dom.comboTimerFill.style.width = `${ctPct}%`; }
+      } else if (c.comboVis !== false) {
+        c.comboVis = false;
         this.dom.comboBadge.classList.add('hidden');
       }
 
-      // 底部折跃冷却与弦长度
-      const cdRatio = 1 - this.snapCooldown / this.snapMaxCooldown;
-      const circumference = 94.25;
-      this.dom.snapRingFg.style.strokeDashoffset = (circumference * (1 - cdRatio)).toFixed(2);
+      // 折跃冷却与弦长度
+      const maxCd = Math.max(0.15, this.effectiveSnapMaxCd);
+      const cdRatio = M.clamp(1 - this.snapCooldown / maxCd, 0, 1);
+      const dashOffset = (94.25 * (1 - cdRatio)).toFixed(1);
+      if (force || c.dashOffset !== dashOffset) {
+        c.dashOffset = dashOffset;
+        this.dom.snapRingFg.style.strokeDashoffset = dashOffset;
+      }
+
       const ready = this.snapCooldown <= 0 && this.trail.length >= 5;
-      this.dom.snapPill.classList.toggle('ready', ready);
-      this.dom.snapStatus.textContent = this.snapCooldown > 0
-        ? `冷却中 ${this.snapCooldown.toFixed(1)}s`
+      if (force || c.ready !== ready) {
+        c.ready = ready;
+        this.dom.snapPill.classList.toggle('ready', ready);
+        if (this.dom.mobileSnapBtn) {
+          this.dom.mobileSnapBtn.classList.toggle('ready', ready);
+          this.dom.mobileSnapBtn.classList.toggle('cooldown', !ready);
+        }
+      }
+
+      const snapStatus = this.snapCooldown > 0
+        ? `冷却中 ${this.snapCooldown.toFixed(1)} 秒`
         : this.trail.length < 5
           ? '移动编织时间弦以激活'
-          : '就绪！左键 / 空格瞬间闪回斩裂';
+          : '就绪！闪回弦尾并强行闭环';
+      if (force || c.snapStatus !== snapStatus) {
+        c.snapStatus = snapStatus;
+        this.dom.snapStatus.textContent = snapStatus;
+      }
 
-      const threadPct = Math.min(100, (this.trail.length / this.threadMaxPoints) * 100);
-      this.dom.threadFill.style.width = `${threadPct.toFixed(1)}%`;
+      if (this.dom.mobileSnapLabel) {
+        const mLbl = this.snapCooldown > 0 ? `${this.snapCooldown.toFixed(1)}秒` : '折跃';
+        if (force || c.mLbl !== mLbl) {
+          c.mLbl = mLbl;
+          this.dom.mobileSnapLabel.textContent = mLbl;
+        }
+      }
 
-      if (this.dom.mobileSnapBtn && this.dom.mobileSnapLabel) {
-        this.dom.mobileSnapBtn.classList.toggle('ready', ready);
-        this.dom.mobileSnapBtn.classList.toggle('cooldown', !ready);
-        this.dom.mobileSnapLabel.textContent = this.snapCooldown > 0
-          ? `${this.snapCooldown.toFixed(1)}s`
-          : '折跃';
+      const threadPct = Math.min(100, Math.round((this.trail.length / this.threadMaxPoints) * 100));
+      if (force || c.threadPct !== threadPct) {
+        c.threadPct = threadPct;
+        this.dom.threadFill.style.width = `${threadPct}%`;
       }
     }
 

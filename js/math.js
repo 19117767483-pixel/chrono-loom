@@ -28,23 +28,7 @@
       return Math.floor(min + Math.random() * (max - min + 1));
     },
 
-    toRoman(num) {
-      const pairs = [
-        [100, 'C'], [90, 'XC'], [50, 'L'], [40, 'XL'],
-        [10, 'X'], [9, 'IX'], [5, 'V'], [4, 'IV'], [1, 'I']
-      ];
-      let n = Math.max(1, Math.floor(num));
-      let out = '';
-      for (const [val, sym] of pairs) {
-        while (n >= val) {
-          out += sym;
-          n -= val;
-        }
-      }
-      return out;
-    },
-
-    // 线段 AB 与 CD 是否相交，返回交点 { x, y, t, u } 或 null
+    // 线段 AB 与 CD 是否相交
     segmentIntersect(a, b, c, d) {
       const rx = b.x - a.x;
       const ry = b.y - a.y;
@@ -91,8 +75,18 @@
       return inside;
     },
 
-    // 点是否在多边形内，或距边小于 margin（提升手感容错）
-    pointInOrNearPolygon(x, y, poly, margin = 12) {
+    // 带 AABB 包围盒快速筛选的多边形命中判定（大幅降低移动端 CPU 开销）
+    pointInOrNearPolygon(x, y, poly, margin = 12, bounds = null) {
+      if (bounds) {
+        if (
+          x < bounds.minX - margin ||
+          x > bounds.maxX + margin ||
+          y < bounds.minY - margin ||
+          y > bounds.maxY + margin
+        ) {
+          return false;
+        }
+      }
       if (this.pointInPolygon(x, y, poly)) return true;
       for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
         if (this.pointToSegmentDist(x, y, poly[j].x, poly[j].y, poly[i].x, poly[i].y) <= margin) {
@@ -102,18 +96,28 @@
       return false;
     },
 
-    // 多边形面积、周长、质心与圆度（等周商 4πA/P²）
+    // 多边形面积、周长、质心、圆度与包围盒
     polygonMetrics(poly) {
       let area2 = 0;
       let cx = 0;
       let cy = 0;
       let perimeter = 0;
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
       const n = poly.length;
-      if (n < 3) return { area: 0, cx: 0, cy: 0, perimeter: 0, circularity: 0, radius: 0 };
+      if (n < 3) {
+        return {
+          area: 0, cx: 0, cy: 0, perimeter: 0, circularity: 0, radius: 0,
+          bounds: { minX: 0, maxX: 0, minY: 0, maxY: 0 }
+        };
+      }
 
       for (let i = 0; i < n; i++) {
         const p1 = poly[i];
         const p2 = poly[(i + 1) % n];
+        if (p1.x < minX) minX = p1.x;
+        if (p1.x > maxX) maxX = p1.x;
+        if (p1.y < minY) minY = p1.y;
+        if (p1.y > maxY) maxY = p1.y;
         const cross = p1.x * p2.y - p2.x * p1.y;
         area2 += cross;
         cx += (p1.x + p2.x) * cross;
@@ -126,86 +130,80 @@
         cx /= 3 * area2;
         cy /= 3 * area2;
       } else {
-        cx = poly.reduce((s, p) => s + p.x, 0) / n;
-        cy = poly.reduce((s, p) => s + p.y, 0) / n;
+        cx = (minX + maxX) * 0.5;
+        cy = (minY + maxY) * 0.5;
       }
 
       const circularity = perimeter > 1 ? Math.min(1, (4 * Math.PI * area) / (perimeter * perimeter)) : 0;
       const radius = Math.sqrt(area / Math.PI);
-      return { area, cx, cy, perimeter, circularity, radius };
+      return {
+        area, cx, cy, perimeter, circularity, radius,
+        bounds: { minX, maxX, minY, maxY }
+      };
     }
   };
 
-  // 弹性星穹网格：对闭环坍缩、折跃冲击波实时做出物理形变与涟漪反馈
-  class WarpGrid {
-    constructor(width, height, spacing = 54) {
-      this.spacing = spacing;
-      this.resize(width, height);
+  // 轻量化波纹冲击队列：替代全屏大网格物理模拟，手机端 60fps 零卡顿同时保留空间扭曲质感
+  class SpaceRipples {
+    constructor() {
+      this.ripples = [];
     }
 
-    resize(width, height) {
-      this.width = width;
-      this.height = height;
-      this.cols = Math.ceil(width / this.spacing) + 2;
-      this.rows = Math.ceil(height / this.spacing) + 2;
-      this.nodes = [];
-      for (let r = 0; r < this.rows; r++) {
-        for (let c = 0; c < this.cols; c++) {
-          const x = c * this.spacing;
-          const y = r * this.spacing;
-          this.nodes.push({ bx: x, by: y, x, y, vx: 0, vy: 0 });
-        }
-      }
+    clear() {
+      this.ripples.length = 0;
     }
 
-    // 施加径向推力或引力坍缩（strength > 0 推开，< 0 向内坍缩）
-    impulse(cx, cy, radius, strength) {
-      const rSq = radius * radius;
-      for (let i = 0; i < this.nodes.length; i++) {
-        const n = this.nodes[i];
-        const dx = n.x - cx;
-        const dy = n.y - cy;
-        const dSq = dx * dx + dy * dy;
-        if (dSq < rSq && dSq > 1) {
-          const d = Math.sqrt(dSq);
-          const falloff = 1 - d / radius;
-          const f = falloff * falloff * strength;
-          n.vx += (dx / d) * f;
-          n.vy += (dy / d) * f;
-        }
-      }
-    }
-
-    // 沿线段施加波动
-    lineImpulse(ax, ay, bx, by, radius, strength) {
-      for (let i = 0; i < this.nodes.length; i++) {
-        const n = this.nodes[i];
-        const d = MathUtil.pointToSegmentDist(n.x, n.y, ax, ay, bx, by);
-        if (d < radius) {
-          const falloff = 1 - d / radius;
-          const angle = Math.atan2(by - ay, bx - ax) + Math.PI * 0.5;
-          const sign = ((n.x - ax) * (by - ay) - (n.y - ay) * (bx - ax)) >= 0 ? 1 : -1;
-          n.vx += Math.cos(angle) * sign * falloff * strength;
-          n.vy += Math.sin(angle) * sign * falloff * strength;
-        }
-      }
+    add(x, y, maxRadius, strength = 18) {
+      if (this.ripples.length >= 10) this.ripples.shift();
+      this.ripples.push({
+        x,
+        y,
+        r: 12,
+        maxR: maxRadius,
+        strength,
+        life: 0.65,
+        maxLife: 0.65
+      });
     }
 
     update(dt) {
-      const spring = 28;
-      const damp = Math.pow(0.08, dt);
-      for (let i = 0; i < this.nodes.length; i++) {
-        const n = this.nodes[i];
-        const fx = (n.bx - n.x) * spring;
-        const fy = (n.by - n.y) * spring;
-        n.vx = (n.vx + fx * dt) * damp;
-        n.vy = (n.vy + fy * dt) * damp;
-        n.x += n.vx * dt;
-        n.y += n.vy * dt;
+      for (let i = this.ripples.length - 1; i >= 0; i--) {
+        const rp = this.ripples[i];
+        rp.life -= dt;
+        if (rp.life <= 0) {
+          this.ripples.splice(i, 1);
+          continue;
+        }
+        const t = 1 - rp.life / rp.maxLife;
+        rp.r = 12 + (rp.maxR - 12) * (1 - Math.pow(1 - t, 2.6));
       }
+    }
+
+    // 计算某世界坐标受空间波纹影响的偏移量
+    sampleOffset(wx, wy) {
+      let ox = 0;
+      let oy = 0;
+      for (let i = 0; i < this.ripples.length; i++) {
+        const rp = this.ripples[i];
+        const dx = wx - rp.x;
+        const dy = wy - rp.y;
+        const dSq = dx * dx + dy * dy;
+        const band = 130;
+        if (dSq < (rp.r + band) * (rp.r + band) && dSq > 4) {
+          const d = Math.sqrt(dSq);
+          const diff = Math.abs(d - rp.r);
+          if (diff < band) {
+            const fade = (1 - diff / band) * (rp.life / rp.maxLife);
+            const push = fade * rp.strength;
+            ox += (dx / d) * push;
+            oy += (dy / d) * push;
+          }
+        }
+      }
+      return { ox, oy };
     }
   }
 
   CL.MathUtil = MathUtil;
-  CL.WarpGrid = WarpGrid;
+  CL.SpaceRipples = SpaceRipples;
 })();
