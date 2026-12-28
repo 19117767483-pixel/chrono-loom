@@ -538,8 +538,16 @@ body.is-touch .mobile-snap-btn {
 }
 
 #codex-overlay {
-  background: radial-gradient(circle at 50% 45%, rgba(6, 10, 26, 0.82), rgba(3, 5, 14, 0.94));
-  backdrop-filter: blur(12px);
+  background: radial-gradient(circle at 50% 45%, rgba(6, 10, 26, 0.92), rgba(3, 5, 14, 0.97));
+  backdrop-filter: blur(14px);
+}
+
+#codex-overlay .modal-panel {
+  background: linear-gradient(155deg, rgba(12, 20, 46, 0.98), rgba(7, 11, 26, 0.98));
+}
+
+#title-overlay.hidden {
+  transition: none;
 }
 
 .title-card, .modal-panel {
@@ -936,5 +944,9 @@ body.is-touch .mobile-snap-btn {
   }
   .summary-grid {
     grid-template-columns: repeat(2, 1fr);
+  }
+  .banner {
+    top: 31%;
+    width: 88vw;
   }
 }
