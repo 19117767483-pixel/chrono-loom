@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#060916" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%23060916'/%3E%3Ccircle cx='32' cy='32' r='20' fill='none' stroke='%235ef2ff' stroke-width='3'/%3E%3Cpolygon points='32,12 40,32 32,52 24,32' fill='%23ffd97d'/%3E%3C/svg%3E" />
+  <title>CHRONO LOOM · 时弦织界</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div id="game-shell">
+    <canvas id="game-canvas"></canvas>
+
+    <!-- 顶部极简星象 HUD -->
+    <header id="hud" class="hud hidden">
+      <div class="hud-left">
+        <div class="stat-group">
+          <span class="stat-label">星环护盾 · AEGIS</span>
+          <div id="hp-pips" class="hp-pips"></div>
+        </div>
+        <div class="stat-group">
+          <span class="stat-label">星纪 · EPOCH</span>
+          <div class="wave-row">
+            <span id="wave-display" class="wave-num">I</span>
+            <div class="wave-bar-track">
+              <div id="wave-bar-fill" class="wave-bar-fill"></div>
+            </div>
+          </div>
+        </div>
+        <div id="relic-tray" class="relic-tray"></div>
+      </div>
+
+      <div class="hud-center">
+        <div id="boss-bar" class="boss-bar hidden">
+          <div class="boss-title-row">
+            <span id="boss-name" class="boss-name">星蚀构体 · ECLIPSE ARCHITECT</span>
+            <span id="boss-phase" class="boss-phase">PHASE I</span>
+          </div>
+          <div class="boss-track">
+            <div id="boss-fill" class="boss-fill"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="hud-right">
+        <div class="score-block">
+          <span class="stat-label">共鸣星尘 · SCORE</span>
+          <div id="score-display" class="score-num">0</div>
+        </div>
+        <div id="combo-badge" class="combo-badge hidden">
+          <span class="combo-mult" id="combo-mult">×1.0</span>
+          <span class="combo-tag" id="combo-tag">RESONANCE</span>
+          <div class="combo-timer-track">
+            <div id="combo-timer-fill" class="combo-timer-fill"></div>
+          </div>
+        </div>
+        <div class="hud-controls">
+          <button id="btn-mute" class="icon-btn" title="音效开关 (M)">♪</button>
+          <button id="btn-pause" class="icon-btn" title="暂停 (ESC)">II</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- 底部技能与折跃冷却指示 -->
+    <footer id="bottom-hud" class="bottom-hud hidden">
+      <div class="ability-pill" id="snap-pill">
+        <div class="ability-ring">
+          <svg viewBox="0 0 36 36">
+            <circle class="ring-bg" cx="18" cy="18" r="15"></circle>
+            <circle id="snap-ring-fg" class="ring-fg" cx="18" cy="18" r="15"></circle>
+          </svg>
+          <span class="ability-key">SPACE</span>
+        </div>
+        <div class="ability-info">
+          <span class="ability-name">时弦折跃 · ECHO SNAP</span>
+          <span id="snap-status" class="ability-sub">左键 / 空格 · 闪回斩裂并强行闭环</span>
+        </div>
+      </div>
+      <div class="loom-meter-pill">
+        <span class="ability-name">织弦长度 · THREAD</span>
+        <div class="thread-track">
+          <div id="thread-fill" class="thread-fill"></div>
+        </div>
+      </div>
+    </footer>
+
+    <!-- 移动端专属触控折跃按钮（仅触屏设备可见） -->
+    <button id="btn-mobile-snap" class="mobile-snap-btn hidden" type="button" aria-label="时弦折跃">
+      <span class="mobile-snap-icon">⚡</span>
+      <span id="mobile-snap-label" class="mobile-snap-label">折跃</span>
+    </button>
+
+    <!-- 中央动态提示横幅 -->
+    <div id="banner" class="banner hidden">
+      <div id="banner-sub" class="banner-sub">EPOCH I</div>
+      <div id="banner-title" class="banner-title">星弦初织</div>
+    </div>
+
+    <!-- 主菜单覆盖层 -->
+    <section id="title-overlay" class="overlay">
+      <div class="title-card">
+        <div class="eyebrow">A GEOMETRIC TIME-WEAVING ARCADE</div>
+        <h1 class="game-title">CHRONO LOOM</h1>
+        <div class="game-subtitle">时弦织界</div>
+        <p class="game-tagline">
+          以光为丝，绕敌成环。无弹幕之器，唯以空间坍缩与时间折跃谱写星穹诗篇。
+        </p>
+
+        <div class="mechanic-cards">
+          <div class="m-card">
+            <div class="m-icon">◎</div>
+            <div class="m-title">闭环坍缩</div>
+            <div class="m-desc">移动拖曳星光轨迹，首尾相交即刻封锁星域并引爆圈内一切敌怪与弹幕</div>
+          </div>
+          <div class="m-card">
+            <div class="m-icon">⚡</div>
+            <div class="m-title">时弦折跃</div>
+            <div class="m-desc">点击左键或按空格，瞬间闪回弦尾并拉出高能弦刃强行收网，击杀立刻刷新冷却</div>
+          </div>
+          <div class="m-card">
+            <div class="m-icon">✦</div>
+            <div class="m-title">星纹共鸣</div>
+            <div class="m-desc">每跨越一个星纪择取一枚星纹遗物，演化引力奇点、余音双环与链式超新星流派</div>
+          </div>
+        </div>
+
+        <div class="theme-picker">
+          <span class="picker-label">星域色调</span>
+          <button class="theme-chip active" data-theme="aurora">星穹极光</button>
+          <button class="theme-chip" data-theme="eclipse">绯红日蚀</button>
+          <button class="theme-chip" data-theme="solstice">鎏金圣殿</button>
+        </div>
+
+        <div class="title-actions">
+          <button id="btn-start" class="primary-btn">
+            <span>启程织界</span>
+            <span class="btn-arrow">→</span>
+          </button>
+          <button id="btn-codex" class="ghost-btn">星域图鉴</button>
+        </div>
+
+        <div class="meta-footer">
+          <span>操控：鼠标引导 / WASD 移动</span>
+          <span>·</span>
+          <span>折跃：左键 / 空格 / Shift</span>
+          <span>·</span>
+          <span>最高记录：<strong id="best-score-title">0</strong></span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 星纹构筑选择界面 -->
+    <section id="relic-overlay" class="overlay hidden">
+      <div class="modal-panel relic-panel">
+        <div class="eyebrow">EPOCH ASCENSION · 星纪跃迁</div>
+        <h2 class="modal-title">择取一枚星纹共鸣</h2>
+        <p class="modal-desc">星纹将永久改写你的时间弦法则，直至本轮织界终结</p>
+        <div id="relic-choices" class="relic-choices"></div>
+      </div>
+    </section>
+
+    <!-- 暂停菜单 -->
+    <section id="pause-overlay" class="overlay hidden">
+      <div class="modal-panel small-panel">
+        <div class="eyebrow">TIME SUSPENDED</div>
+        <h2 class="modal-title">星域静滞</h2>
+        <div class="pause-stats" id="pause-stats"></div>
+        <div class="modal-actions">
+          <button id="btn-resume" class="primary-btn">继续织界</button>
+          <button id="btn-restart-pause" class="ghost-btn">重新开始</button>
+          <button id="btn-menu-pause" class="ghost-btn">返回主殿</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 图鉴弹窗 -->
+    <section id="codex-overlay" class="overlay hidden">
+      <div class="modal-panel codex-panel">
+        <div class="eyebrow">ASTRAL CODEX</div>
+        <h2 class="modal-title">星域构体图鉴</h2>
+        <div class="codex-grid">
+          <div class="codex-item">
+            <div class="codex-swatch swatch-mote"></div>
+            <div>
+              <h4>微光碎屑 · Mote</h4>
+              <p>结群游弋的菱形能量体。极易大批量封入星环，是堆叠高倍共鸣与刷新折跃冷却的最佳燃料。</p>
+            </div>
+          </div>
+          <div class="codex-item">
+            <div class="codex-swatch swatch-seeker"></div>
+            <div>
+              <h4>猎手棱锥 · Seeker</h4>
+              <p>蓄力后高速冲刺的锐角猎手。引导它冲入你尚未收口的弧线，再用折跃瞬间合围反杀。</p>
+            </div>
+          </div>
+          <div class="codex-item">
+            <div class="codex-swatch swatch-weaver"></div>
+            <div>
+              <h4>折跃星环 · Weaver</h4>
+              <p>缓慢旋转并散射星尘弹幕。闭环坍缩可直接吞噬圈内所有敌方弹幕，将其转化为高额加分与共振波。</p>
+            </div>
+          </div>
+          <div class="codex-item">
+            <div class="codex-swatch swatch-splitter"></div>
+            <div>
+              <h4>裂变晶体 · Splitter</h4>
+              <p>翡翠八面体。若仅用弦刃斩裂会分裂为三枚追踪碎屑；唯有将其完整封入闭环坍缩，方能彻底湮灭。</p>
+            </div>
+          </div>
+          <div class="codex-item">
+            <div class="codex-swatch swatch-aegis"></div>
+            <div>
+              <h4>锚点壁垒 · Aegis</h4>
+              <p>披覆双层圣盾的方碑构体。需两次打击或高能多目标闭环击穿，摧毁后必掉星髓修复护盾。</p>
+            </div>
+          </div>
+          <div class="codex-item">
+            <div class="codex-swatch swatch-boss"></div>
+            <div>
+              <h4>星蚀构体 · Eclipse Architect</h4>
+              <p>每三纪降临的巨型星象 Boss。先用闭环剥离其外环星核节点，待核心失护后一举以巨环重创。</p>
+            </div>
+          </div>
+        </div>
+        <div class="modal-actions">
+          <button id="btn-close-codex" class="primary-btn">明了星律</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 结算画面 -->
+    <section id="gameover-overlay" class="overlay hidden">
+      <div class="modal-panel gameover-panel">
+        <div class="eyebrow">THREAD DISSOLVED · 时弦归寂</div>
+        <h2 class="modal-title" id="gameover-rank">星穹织梦者</h2>
+        <div class="summary-grid">
+          <div class="summary-cell">
+            <span class="s-label">最终共鸣分</span>
+            <strong id="final-score" class="s-val highlight">0</strong>
+          </div>
+          <div class="summary-cell">
+            <span class="s-label">历史最高</span>
+            <strong id="final-best" class="s-val">0</strong>
+          </div>
+          <div class="summary-cell">
+            <span class="s-label">抵达星纪</span>
+            <strong id="final-wave" class="s-val">I</strong>
+          </div>
+          <div class="summary-cell">
+            <span class="s-label">最大单环封杀</span>
+            <strong id="final-max-loop" class="s-val">0</strong>
+          </div>
+          <div class="summary-cell">
+            <span class="s-label">闭环总计</span>
+            <strong id="final-loops" class="s-val">0</strong>
+          </div>
+          <div class="summary-cell">
+            <span class="s-label">湮灭构体</span>
+            <strong id="final-kills" class="s-val">0</strong>
+          </div>
+        </div>
+        <div class="modal-actions">
+          <button id="btn-retry" class="primary-btn">
+            <span>再织星穹</span>
+            <span class="btn-arrow">↻</span>
+          </button>
+          <button id="btn-back-menu" class="ghost-btn">返回主殿</button>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script defer src="js/math.js"></script>
+  <script defer src="js/audio.js"></script>
+  <script defer src="js/relics.js"></script>
+  <script defer src="js/particles.js"></script>
+  <script defer src="js/entities.js"></script>
+  <script defer src="js/renderer.js"></script>
+  <script defer src="js/game.js"></script>
+</body>
+</html>
